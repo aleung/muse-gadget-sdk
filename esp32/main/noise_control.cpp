@@ -1605,6 +1605,22 @@ static char *build_register_json(void) {
     }
 #endif
 
+#if CONFIG_HOMEHUB_FRIDGE_FRAME_PULL
+    // Stage 3.9: the fridge display's change event. The agent renders
+    // new frames on the VM and sends this instead of pushing a frame:
+    // the gadget re-reads its view manifest and re-draws the view it
+    // is currently showing, so a content update never switches the
+    // view the user is looking at.
+    add_command(commands, "fridge.content_changed",
+                "Tell the fridge display that the content it shows has "
+                "changed on this VM. The gadget re-reads its view "
+                "manifest and re-draws the view it is currently "
+                "showing; it does not switch views. Takes no "
+                "parameters and replies at once; the refresh itself "
+                "finishes in the background.",
+                nullptr, nullptr);
+#endif
+
 #if CONFIG_MUSE_WASM_APPS
     muse_apps_advertise(commands);   // app.run and app.stop
 #endif

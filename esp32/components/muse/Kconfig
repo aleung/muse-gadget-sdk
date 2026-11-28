@@ -52,6 +52,10 @@ menu "Muse"
             bool "Seeed reTerminal Sticky (480x800 touch e-paper, experimental)"
             depends on IDF_TARGET_ESP32S3
 
+        config MUSE_BOARD_WAVESHARE_S3_EPAPER_397
+            bool "Waveshare ESP32-S3-ePaper-3.97 (800x480 e-paper, buttons, no touch, experimental)"
+            depends on IDF_TARGET_ESP32S3
+
         config MUSE_BOARD_WAVESHARE_S3_216
             bool "Waveshare ESP32-S3-Touch-AMOLED-2.16"
             depends on IDF_TARGET_ESP32S3
@@ -218,6 +222,7 @@ menu "Muse"
         default "waveshare_s3_175" if MUSE_BOARD_WAVESHARE_S3_175
         default "ostb_echoear_2st" if MUSE_BOARD_OSTB_ECHOEAR_2ST
         default "reterminal_sticky" if MUSE_BOARD_RETERMINAL_STICKY
+        default "waveshare_s3_epaper_397" if MUSE_BOARD_WAVESHARE_S3_EPAPER_397
         default "waveshare_s3_216" if MUSE_BOARD_WAVESHARE_S3_216
         default "waveshare_s3_206" if MUSE_BOARD_WAVESHARE_S3_206
         default "waveshare_s3_185b" if MUSE_BOARD_WAVESHARE_S3_185B
@@ -266,10 +271,12 @@ menu "Muse"
     config MUSE_UI_FREEINK
         bool
         default y if MUSE_BOARD_RETERMINAL_STICKY
+        default y if MUSE_BOARD_WAVESHARE_S3_EPAPER_397
 
     config MUSE_FREEINK_DEVICE
         string
         default "STICKY" if MUSE_BOARD_RETERMINAL_STICKY
+        default "WS397" if MUSE_BOARD_WAVESHARE_S3_EPAPER_397
         default ""
 
     config MUSE_STICKY_SD

@@ -1,0 +1,50 @@
+# Waveshare ESP32-S3-ePaper-3.97 Muse UI: ESP32-S3-WROOM-1-N16R8 (16 MB
+# flash, 8 MB octal PSRAM), native USB, a 3.97 inch 800x480 black/white
+# SSD1677 e-paper on SPI. Load after sdkconfig.muse.
+#
+# Hardware reference: waveshareteam/ESP32-S3-ePaper-3.97 vendor sources and
+# FreeInk's ws397 profile (freeink-sdk docs/waveshare-epaper-397-support.md,
+# libs/hardware/BoardConfig WS_EPAPER_397), both from the vendor demo:
+#   EPD SPI SCK 11, MOSI 12, CS 10, DC 9, RST 46, BUSY 3 (20 MHz);
+#   EPD power rail is the AXP2101 PMIC's ALDO3 (I2C 0x34, SDA 41 / SCL 42),
+#   NOT a GPIO and NOT a TG28 — the PMIC is an AXP2101;
+#   buttons UP 4, OK 5, DOWN 6, BOOT 0, all active-low; no touch panel;
+#   PCF85063 RTC 0x51, SHTC3 0x70, QMI8658 IMU 0x6B on the same I2C bus;
+#   ES8311 codec (MCLK 13, BCK 14, WS 47, DIN 21, DOUT 48, PA 39) — audio is
+#   not wired up in this v1 display-only port.
+# FreeInk drives the panel (its "ws397" profile, FREEINK_DEVICE_WS397);
+# Muse's e-ink layer draws on it (eink/). The AXP2101 rail is switched by
+# FreeInk's EpdBus through the TwoWire shim in
+# components/muse/boards/board_waveshare_s3_epaper_397_wire.cpp.
+CONFIG_IDF_TARGET="esp32s3"
+CONFIG_MUSE_DEVICE_MODEL_ID="muse-gadget-waveshare-s3-epaper-397"
+CONFIG_MUSE_DEVICE_MODEL_NAME="Waveshare ESP32-S3-ePaper-3.97"
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+
+CONFIG_MUSE_BOARD_WAVESHARE_S3_EPAPER_397=y
+CONFIG_MUSE_CJK_FONT=y
+CONFIG_HOMEHUB_LED_BACKEND_MUSE=y
+CONFIG_HOMEHUB_BLE_NAME_SUFFIX="-Disp"
+# BOOT (GPIO0) is Home Link's setup button; the board file also reads it as
+# the Back/Escape key (the Sticky double-uses its AI button the same way).
+CONFIG_HOMEHUB_BUTTON_GPIO=0
+CONFIG_HOMEHUB_BUTTON_LABEL="BOOT"
+
+CONFIG_ESPTOOLPY_FLASHMODE_DIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
+# The USB-C port goes straight to the chip's USB Serial/JTAG, which is the
+# console (CONFIG_MUSE_CONSOLE_UART stays off for this board).
+
+# Pull the fridge frame from the VM itself (main/fridge_pull.c): once the
+# Link session is up after boot, then every 3 h (the
+# HOMEHUB_FRIDGE_FRAME_PULL_INTERVAL_MIN default), so the display recovers
+# from a power cut without waiting for a VM push.
+CONFIG_HOMEHUB_FRIDGE_FRAME_PULL=y
+
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_MODE_QUAD=n
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y

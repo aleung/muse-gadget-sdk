@@ -87,7 +87,19 @@ typedef struct {
 // at the result-queue boundary, before every control chunk, tunnel batch and
 // ping. Download admission also leaves this margin after its allocations.
 // It is not a contiguous-allocation requirement or a reservation.
-#define NOISE_TX_DMA_RESERVE_BYTES (16 * 1024)
+//
+// Fridge build deviation (stage 3.7, 2026-11-19): halved to 8 KiB. The
+// upstream 16 KiB is sized for tunnel batches and voice/video bursts;
+// this board is display-only — the tunnel carries no traffic (rx/tx 0
+// in every health sample) and its session sends are sub-KiB control
+// messages and file GETs. At 16 KiB the margin pushed download
+// admission's keep (reserve + 6 KiB fetch stack + ~4 KiB draw + 4 KiB
+// fetch reserve ≈ 30.5 KiB) above the steady-state DMA free (~27 KiB
+// once the sidebar task and a drawn frame are resident), so every
+// rocker view switch was refused with out_of_memory while the boot
+// fetch (DMA free ~33 KiB+) still passed. At 8 KiB, keep ≈ 22.5 KiB
+// and switch fetches are admitted with ~4 KiB to spare.
+#define NOISE_TX_DMA_RESERVE_BYTES (8 * 1024)
 
 // Total-free burst margin for tunnel batches, result dequeue, every control
 // chunk and tunnel pings. Optionally return the same sample for diagnostics.

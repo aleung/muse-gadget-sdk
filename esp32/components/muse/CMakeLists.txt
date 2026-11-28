@@ -96,6 +96,12 @@ if(CONFIG_MUSE_ENABLED)
     elseif(CONFIG_MUSE_BOARD_RETERMINAL_STICKY)
         list(APPEND srcs "boards/board_reterminal_sticky.c")
         list(APPEND srcs "boards/board_reterminal_sticky_eink.cpp")
+    elseif(CONFIG_MUSE_BOARD_WAVESHARE_S3_EPAPER_397)
+        list(APPEND srcs "boards/board_waveshare_s3_epaper_397.c")
+        # FreeInk's IDF TwoWire is declaration-only; this board's panel rail
+        # (AXP2101 ALDO3, via FreeInk's Axp2101.h) needs the i2c_master
+        # backing in this file, which also serves the board file's PMIC reads.
+        list(APPEND srcs "boards/board_waveshare_s3_epaper_397_wire.cpp")
     elseif(CONFIG_MUSE_BOARD_WAVESHARE_S3_216)
         list(APPEND srcs "boards/board_waveshare_s3_216.c" "boards/muse_lcd_bands.c")
     elseif(CONFIG_MUSE_BOARD_WAVESHARE_S3_206)

@@ -59,6 +59,14 @@ bool muse_ui_image_size(int *w, int *h);
 int muse_ui_image_bits(void);
 /* The image is complete: a four-gray e-paper dithers it to its grays. */
 void muse_ui_image_done(void);
+/*
+ * Fridge sidebar (stage 3), from the sidebar task: a composed band for
+ * the panel's leftmost 40 px (480 rows of 5 bytes, framebuffer
+ * encoding, 1 = white, MSB the leftmost pixel). The e-ink UI
+ * window-updates it onto the panel and re-applies it after every full
+ * present. Repeated calls with an unchanged band are free.
+ */
+void muse_eink_strip_update(const uint8_t *band);
 bool muse_ui_image_draw(int x, int y, int w, int h, const uint16_t *pixels);
 void muse_ui_image_hide(void);
 /* Watcher camera mode: shows an on-screen shutter hint over the live image. */

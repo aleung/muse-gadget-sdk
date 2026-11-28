@@ -673,6 +673,52 @@ menu "ESP32 Device SDK"
             image: the display backends, and boards with the full UI, PSRAM
             for the image and a JPEG decoder in ROM or hardware.
 
+    config HOMEHUB_FRIDGE_FRAME_PULL
+        bool "Pull a display frame from the VM on a schedule (fridge display)"
+        depends on HOMEHUB_DISPLAY_COMMANDS
+        default n
+        help
+            The gadget itself fetches a frame image from a fixed path on
+            the VM — the same fetch display.draw_file uses — once the Link
+            session is up after boot, then again every
+            HOMEHUB_FRIDGE_FRAME_PULL_INTERVAL_MIN minutes, and draws it
+            full screen. For a fridge-mounted display that must come back
+            on its own after a power cut, without the VM pushing. A failed
+            pull is logged, leaves the current screen alone and retries
+            after 5 minutes rather than waiting out the interval.
+
+    config HOMEHUB_FRIDGE_FRAME_PATH
+        string "VM path of the frame the gadget pulls"
+        depends on HOMEHUB_FRIDGE_FRAME_PULL
+        default "workspace/fridge-display/agent/renderer/schemes/scheme_c_frame.jpg"
+        help
+            Path on the VM, relative to the user's home, of the image to
+            fetch and draw: a baseline JPEG the size of the screen (or raw
+            RGB565), the formats display.draw_file accepts.
+
+    config HOMEHUB_FRIDGE_VIEWS_PATH
+        string "VM path of the view manifest the gadget pulls"
+        depends on HOMEHUB_FRIDGE_FRAME_PULL
+        default "workspace/fridge-display/agent/renderer/schemes/views.json"
+        help
+            Path on the VM, relative to the user's home, of a JSON
+            manifest {"views": ["<frame path>", ...]} naming the frames
+            the rocker switches between, each in the same path form as
+            HOMEHUB_FRIDGE_FRAME_PATH. The gadget fetches it when the
+            Link session comes up (and again when a session returns) and
+            holds it in RAM; the periodic pull draws the current view.
+            If the manifest cannot be fetched or parsed, the gadget
+            keeps the single built-in frame path above.
+
+    config HOMEHUB_FRIDGE_FRAME_PULL_INTERVAL_MIN
+        int "Minutes between frame pulls"
+        depends on HOMEHUB_FRIDGE_FRAME_PULL
+        range 5 1440
+        default 180
+        help
+            How often the gadget re-fetches the frame once the post-boot
+            pull has happened.
+
     config HOMEHUB_PRE_DVT_GPIO
         bool "Use pre-DVT GPIO assignments"
         depends on HOMEHUB_LED_BACKEND_PWM_RGB

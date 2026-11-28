@@ -133,6 +133,11 @@ endif()
 if(CONFIG_HOMEHUB_WAVESHARE_154G_SHTC3)
     list(APPEND GADGET_SRCS "waveshare_154g_shtc3.c")
 endif()
+if(CONFIG_HOMEHUB_FRIDGE_FRAME_PULL)
+    list(APPEND GADGET_SRCS "fridge_pull.c" "fridge_keys.c"
+        "fridge_keys_logic.c" "fridge_views.c" "fridge_strip_logic.c"
+        "fridge_strip.c")
+endif()
 
 if(CONFIG_HOMEHUB_VOICE)
     list(APPEND GADGET_SRCS

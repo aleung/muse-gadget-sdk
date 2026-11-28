@@ -87,6 +87,11 @@
 #if CONFIG_HOMEHUB_WAVESHARE_154G_SHTC3
 #include "waveshare_154g_shtc3.h"
 #endif
+#if CONFIG_HOMEHUB_FRIDGE_FRAME_PULL
+#include "fridge_keys.h"
+#include "fridge_pull.h"
+#include "fridge_strip.h"
+#endif
 #if CONFIG_MUSE_WATCHER_CAMERA
 #include "boards/watcher_camera.h"
 #define camera_capture_base64 watcher_camera_capture
@@ -2004,6 +2009,26 @@ static cJSON *on_ws_command(
             return command_error("missing_param",
                                  draw_file ? "path is required" : "url is required");
         }
+#if CONFIG_HOMEHUB_FRIDGE_FRAME_PULL
+        if (draw_file && !cJSON_IsNumber(row)
+            && fridge_pull_path_is_view(target->valuestring)) {
+            // Stage 3.9: a push of one of the fridge views' own frames.
+            // (Defensive twin of fridge.content_changed below: agents
+            // should send the event; a frame push that still arrives
+            // is folded into the same refresh rather than drawn.)
+            // Drawing it here would put that view on the panel while
+            // the pull task still holds the user's current view as
+            // current — the next rocker tilt then steps from the stale
+            // index and the panel jumps two views. The push's news is
+            // only "the frames changed": hand it to the pull task,
+            // which re-reads the manifest and re-draws the current
+            // view. The panel never leaves the view the user is on.
+            fridge_pull_request_refresh();
+            cJSON *result = cJSON_CreateObject();
+            cJSON_AddBoolToObject(result, "ok", true);
+            return result;
+        }
+#endif
         draw_url_ctx_t *ctx = calloc(1, sizeof(*ctx));
         if (!ctx) return command_error("out_of_memory", "failed to allocate");
         ctx->session_generation = session_generation;
@@ -2023,6 +2048,18 @@ static cJSON *on_ws_command(
     }
     if (strcmp(command, "display.show_animation") == 0) {
         led_status_show_animation();
+        cJSON *result = cJSON_CreateObject();
+        cJSON_AddBoolToObject(result, "ok", true);
+        return result;
+    }
+#endif
+#if CONFIG_HOMEHUB_FRIDGE_FRAME_PULL
+    if (strcmp(command, "fridge.content_changed") == 0) {
+        // Stage 3.9: the agent's change event — the intended way to
+        // announce new frames (advertised in noise_control.cpp). The
+        // pull task re-reads the manifest and re-draws the current
+        // view; nothing is drawn here and the view never switches.
+        fridge_pull_request_refresh();
         cJSON *result = cJSON_CreateObject();
         cJSON_AddBoolToObject(result, "ok", true);
         return result;
@@ -2760,6 +2797,14 @@ void app_run(void) {
     noise_ctrl_init(identity_node_id(), identity_ble_name(), on_ws_control_status);
     noise_ctrl_set_command_cb(on_ws_command);
     noise_ctrl_set_agent_name_cb(led_status_set_title);
+#if CONFIG_HOMEHUB_FRIDGE_FRAME_PULL
+    fridge_pull_start();
+    fridge_keys_start();
+    // The sidebar (fridge_strip_start) is deliberately not started
+    // here: fridge_pull starts it after the first frame is drawn —
+    // its boot-window footprint starved the image fetch on stage 3
+    // builds (stage 3.5).
+#endif
     heap_snapshot("after noise_ctrl_init");
 #if CONFIG_HOMEHUB_BLE_COMMANDS
     ble_commands_init(&s_ble_cmd_ops);

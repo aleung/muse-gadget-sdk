@@ -40,6 +40,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
 #include "freertos/queue.h"
@@ -104,6 +105,12 @@ static std::atomic<bool> s_ready{}, s_paused{}, s_dark{}, s_draw_now{}, s_want_f
 static std::atomic<bool> s_face_active{true}, s_image_shown{};
 static int s_fast_count;
 static std::atomic<bool> s_need_clean{true};
+#if CONFIG_HOMEHUB_FRIDGE_FRAME_PULL
+/* Pulled-frame presents between full refreshes: fast (differential)
+ * refreshes, with one clean present in every FRIDGE_IMAGE_CLEAN_EVERY
+ * as a ghosting backstop (see present_image). */
+#define FRIDGE_IMAGE_CLEAN_EVERY 10
+#endif
 static std::atomic<uint32_t> s_navigation_epoch{}, s_presented_epoch{};
 
 /* The layout, worked out as muse_ui.c does for the full layout. */
@@ -731,17 +738,111 @@ static bool present_image(void)
     }
     /* The framebuffer keeps the MSB plane: the black-and-dark half, for a
      * panel without four tones. */
+#if CONFIG_HOMEHUB_FRIDGE_FRAME_PULL
+    /* Fridge build: black and white only. The sidebar's windowed
+     * updates cannot run after a grayscale present — the controller's
+     * two RAM planes then hold the gray planes, and the driver falls
+     * back to a full black-and-white repaint for any windowed diff —
+     * so the frame goes up as its MSB plane. The renderer compensates
+     * for the lost dark-gray tier (dithered urgency rows).
+     *
+     * The present itself is fast (differential): a full refresh's
+     * black/white flashing costs ~2 s on every view switch and
+     * content push, to clear ghosting that static frames accrue only
+     * slowly. One present in FRIDGE_IMAGE_CLEAN_EVERY still goes
+     * clean as a backstop, and the first after boot is clean (the
+     * counter starts one short). Residue is judged on the panel
+     * (user experiment, 2026-11-27); reverting is restoring the
+     * unconditional FULL_REFRESH here. */
+    static unsigned s_image_present_count = FRIDGE_IMAGE_CLEAN_EVERY - 1;
+    bool clean = ++s_image_present_count % FRIDGE_IMAGE_CLEAN_EVERY == 0;
+    s_display.displayBuffer(clean ? EInkDisplay::FULL_REFRESH
+                                  : EInkDisplay::FAST_REFRESH);
+#else
     if (planes && s_display.displayGrayscaleBase(freeink::GrayscaleMode::Absolute)) {
         s_display.copyGrayscaleBuffers(planes, planes + fb_len);
         s_display.displayGrayBuffer();
     } else {
         s_display.displayBuffer(EInkDisplay::FULL_REFRESH);
     }
+#endif
     s_need_clean = true;   /* back to black and white with a full refresh */
     s_fast_count = 0;
     xSemaphoreGive(s_image_mutex);
     return true;
 }
+
+/* ─── Sidebar band (fridge stage 3) ─────────────────────────────────────── */
+
+#if CONFIG_HOMEHUB_FRIDGE_FRAME_PULL
+
+/* The sidebar task (main/fridge_strip.c) owns the gadget's left-edge
+ * band — clock, temperature, fault icons — and hands composed bands
+ * over through muse_eink_strip_update(). Only this task touches the
+ * panel: a band is window-updated in the loop (even while the UI
+ * sleeps, so the clock keeps ticking as the gadget's proof of life)
+ * and re-applied after every full present, which overwrites the band
+ * with the frame's own left edge. Bands are the framebuffer's leftmost
+ * 40 px: 480 rows of 5 bytes. */
+static SemaphoreHandle_t s_strip_mutex;
+static uint8_t s_strip_band[480 * 5];
+static uint8_t s_strip_applied[480 * 5];
+static bool s_strip_valid;        /* a band has been handed over */
+static bool s_strip_pending;      /* ... and changed since the apply */
+static bool s_strip_overwritten;  /* a full present overwrote the band */
+
+extern "C" void muse_eink_strip_update(const uint8_t *band)
+{
+    if (!band || !s_strip_mutex) return;
+    xSemaphoreTake(s_strip_mutex, portMAX_DELAY);
+    if (!s_strip_valid || memcmp(s_strip_band, band, sizeof(s_strip_band)) != 0) {
+        memcpy(s_strip_band, band, sizeof(s_strip_band));
+        s_strip_valid = true;
+        s_strip_pending = true;
+    }
+    xSemaphoreGive(s_strip_mutex);
+    if (s_task) xTaskNotifyGive(s_task);
+}
+
+/* UI task only. */
+static void strip_apply(void)
+{
+    if (!s_strip_valid) return;
+    bool overwritten = s_strip_overwritten;
+    if (!overwritten && !s_strip_pending) return;
+    static uint8_t band[480 * 5];
+    xSemaphoreTake(s_strip_mutex, portMAX_DELAY);
+    memcpy(band, s_strip_band, sizeof(band));
+    s_strip_pending = false;
+    xSemaphoreGive(s_strip_mutex);
+    if (!overwritten && memcmp(band, s_strip_applied, sizeof(band)) == 0) return;
+
+    uint8_t *fb = s_display.getFrameBuffer();
+    size_t row_bytes = (size_t)s_display.getDisplayWidthBytes();
+    int rows = s_display.getDisplayHeight();
+    if (!fb || row_bytes < 100 || rows != 480) return;
+    /* The band lives at framebuffer x in [760, 800): the edge the
+     * server renderer's strip occupies in the panel's working
+     * orientation. The first stage-3 build wrote it at x = 0, which
+     * put the device strip on the opposite edge from the frame's own
+     * strip, reading the wrong way (user photo, 2026-11-18). The
+     * composer emits the band pre-rotated to match this placement. */
+    for (int y = 0; y < rows; y++) {
+        memcpy(fb + (size_t)y * row_bytes + 95, band + (size_t)y * 5, 5);
+    }
+    s_display.displayWindow(760, 0, 40, (uint16_t)rows);
+    /* Bookkeeping: this build is single-buffer (the muse component
+     * defines EINK_DISPLAY_SINGLE_BUFFER_MODE), so the driver diffs
+     * the window against the controller's RED plane — which a full
+     * present re-seeds from the displayed frame, and which the
+     * windowed path itself re-seeds from the window's new content
+     * after each refresh. The band's baseline therefore stays truthful
+     * across window updates with nothing to repair here. */
+    memcpy(s_strip_applied, band, sizeof(band));
+    s_strip_overwritten = false;
+}
+
+#endif  // CONFIG_HOMEHUB_FRIDGE_FRAME_PULL
 
 /* ─── The loop ──────────────────────────────────────────────────────────── */
 
@@ -823,6 +924,12 @@ static void draw(const InputSnapshot &input)
         }
         present();
     }
+#if CONFIG_HOMEHUB_FRIDGE_FRAME_PULL
+    /* The present overwrote the sidebar band with the frame's own left
+     * edge: put the gadget's band back. */
+    s_strip_overwritten = true;
+    strip_apply();
+#endif
     /* Input sampled during a page refresh still belongs to the old page. */
     if (epoch == s_navigation_epoch.load()) s_presented_epoch = epoch;
 }
@@ -907,6 +1014,11 @@ static void ui_task(void *arg)
          * every 200 ms. Paused, display_pause(false) notifies. */
         ulTaskNotifyTake(pdTRUE, s_paused ? portMAX_DELAY : s_dark ? pdMS_TO_TICKS(200) : wait);
         if (s_paused) continue;
+#if CONFIG_HOMEHUB_FRIDGE_FRAME_PULL
+        /* The sidebar ticks even while the UI sleeps: its clock is the
+         * gadget's proof of life. A no-op unless a band changed. */
+        strip_apply();
+#endif
         float now = (float)esp_timer_get_time() / 1e6f;
 
         /* Asleep: one clean refresh of what's showing, then nothing until awake. */
@@ -914,13 +1026,39 @@ static void ui_task(void *arg)
         if (asleep && !s_dark) {
             s_dark = true;
             s_need_clean = true;
+#if CONFIG_HOMEHUB_FRIDGE_FRAME_PULL
+            /* The wake side's twin (see below): a pulled fridge frame
+             * is static and already clean, so the stock sleep-entry
+             * refresh only flickers the unchanged picture — seen on
+             * hardware as a flicker with nobody touching the gadget,
+             * at the auto-sleep moment (user log, 2026-11-27). Skip
+             * the draw; the panel holds the frame and the strip keeps
+             * ticking. */
+            if (!s_image_shown) draw(InputSnapshot{});
+#else
             draw(InputSnapshot{});
+#endif
             continue;
         }
         if (!asleep && s_dark) {
             s_dark = false;
             s_need_clean = true;
+#if CONFIG_HOMEHUB_FRIDGE_FRAME_PULL
+            /* A pulled fridge frame is static: waking must not spend a
+             * clean refresh re-drawing the view already on the panel.
+             * A rocker tilt both wakes the UI and starts the pull
+             * task's fetch of the next view, so the stock wake redraw
+             * flashes the old view, sits out the ~2 s fetch, and only
+             * then refreshes to the new one (user report, 2026-11-27).
+             * The image draw that lands sets s_draw_now itself and is
+             * clean anyway (s_need_clean above stays set), so skipping
+             * the wake redraw loses nothing; if no image is coming,
+             * the held frame is already the right picture. The face
+             * and pairing pages keep the stock wake redraw. */
+            if (!s_image_shown) s_draw_now = true;
+#else
             s_draw_now = true;
+#endif
         }
         if (s_dark) continue;
 
@@ -1051,6 +1189,9 @@ extern "C" esp_err_t muse_ui_start(void)
     s_art = (uint8_t *)heap_caps_malloc((size_t)(MUSE_PX_W * 5 + 7) / 8 * MUSE_PX_W * 5, MALLOC_CAP_SPIRAM);
     s_art_rows = (uint16_t *)heap_caps_malloc((size_t)MUSE_PX_W * 5 * ART_STRIP * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
     s_image_mutex = xSemaphoreCreateMutex();
+#if CONFIG_HOMEHUB_FRIDGE_FRAME_PULL
+    s_strip_mutex = xSemaphoreCreateMutex();
+#endif
     s_touch_q = xQueueCreate(32, sizeof(TouchEvent));
     if (!s_art || !s_art_rows || !s_image_mutex || !s_touch_q) return ESP_ERR_NO_MEM;
 
@@ -1148,6 +1289,79 @@ extern "C" bool muse_ui_image_draw(int x, int y, int w, int h, const uint16_t *p
     return true;
 }
 
+#if CONFIG_HOMEHUB_FRIDGE_FRAME_PULL
+/* ─── Pulled-frame cache (fridge stage 3.13) ──────────────────────────
+ *
+ * The pull task (main/fridge_pull.c) prefetches every view's frame so
+ * a rocker step switches without a network fetch. While the hold is
+ * on, a completed fetch still dithers into s_image_bits (see
+ * muse_ui_image_done) but is not presented; the pull task snapshots
+ * the bits into a slot with muse_eink_fridge_cache_store() and later
+ * presents a slot directly with muse_eink_fridge_cache_show(). Slots
+ * hold the dithered planes exactly as present_image() consumes them.
+ * The slot count mirrors FRIDGE_VIEWS_MAX in main/fridge_views.h;
+ * store/show validate against it, so a drift between the two only
+ * ever loses the extra slots, never corrupts. */
+#define FRIDGE_IMAGE_CACHE_SLOTS 8
+static bool s_fridge_hold;
+static uint8_t *s_fridge_cache[FRIDGE_IMAGE_CACHE_SLOTS];
+
+static size_t fridge_image_bits_bytes(void)
+{
+    return 2 * (size_t)((g_w + 7) / 8) * (size_t)g_h;
+}
+
+extern "C" void muse_eink_fridge_hold(bool on) { s_fridge_hold = on; }
+
+extern "C" bool muse_eink_fridge_cache_store(unsigned slot)
+{
+    if (slot >= FRIDGE_IMAGE_CACHE_SLOTS || !s_ready) return false;
+    xSemaphoreTake(s_image_mutex, portMAX_DELAY);
+    bool ok = false;
+    if (s_image_bits) {
+        if (!s_fridge_cache[slot]) {
+            s_fridge_cache[slot] = (uint8_t *)heap_caps_malloc(
+                fridge_image_bits_bytes(), MALLOC_CAP_SPIRAM);
+        }
+        if (s_fridge_cache[slot]) {
+            memcpy(s_fridge_cache[slot], s_image_bits,
+                   fridge_image_bits_bytes());
+            ok = true;
+        }
+    }
+    xSemaphoreGive(s_image_mutex);
+    return ok;
+}
+
+extern "C" bool muse_eink_fridge_cache_show(unsigned slot)
+{
+    if (slot >= FRIDGE_IMAGE_CACHE_SLOTS || !s_ready) return false;
+    xSemaphoreTake(s_image_mutex, portMAX_DELAY);
+    bool ok = false;
+    if (s_fridge_cache[slot]) {
+        if (!s_image_bits) {
+            s_image_bits = (uint8_t *)heap_caps_calloc(
+                1, fridge_image_bits_bytes(), MALLOC_CAP_SPIRAM);
+        }
+        if (s_image_bits) {
+            memcpy(s_image_bits, s_fridge_cache[slot],
+                   fridge_image_bits_bytes());
+            if (!s_image_shown) navigation_changed();
+            s_image_shown = true;
+            ok = true;
+        }
+    }
+    xSemaphoreGive(s_image_mutex);
+    if (ok) {
+        /* Present now, as muse_ui_image_done() would: wake the UI so
+         * the draw is not left sitting while the task is dark. */
+        muse_state_set_asleep(false);
+        request_draw();
+    }
+    return ok;
+}
+#endif  // CONFIG_HOMEHUB_FRIDGE_FRAME_PULL
+
 extern "C" void muse_ui_image_done(void)
 {
     /* E-paper shows the image whole, once it's all here. */
@@ -1155,9 +1369,27 @@ extern "C" void muse_ui_image_done(void)
     xSemaphoreTake(s_image_mutex, portMAX_DELAY);
     if (s_image_buf) {
         dither_image();
+#if CONFIG_HOMEHUB_FRIDGE_FRAME_PULL
+        /* A prefetched frame is dithered but not presented: the pull
+         * task snapshots the bits (muse_eink_fridge_cache_store) and
+         * presents the view the user is on once the set is complete. */
+        if (s_fridge_hold) {
+            xSemaphoreGive(s_image_mutex);
+            return;
+        }
+#endif
         s_image_new = s_image_bits != nullptr;
     }
     xSemaphoreGive(s_image_mutex);
+    /* Wake for the presentation: while the UI is dark (auto-sleep), the
+     * UI task loops before ever consuming s_image_new, so a frame that
+     * completes then would sit unpresented even though the fetch already
+     * reported success. muse_ui_image_draw() only wakes when it allocates
+     * a fresh buffer, which later images don't. Waking here — the one
+     * completion point every drawn image passes through — also pokes the
+     * idle timer, so the UI stays up long enough to present and only
+     * then may sleep again, leaving the image on the panel. */
+    if (s_image_new) muse_state_set_asleep(false);
     request_draw();
 }
 
