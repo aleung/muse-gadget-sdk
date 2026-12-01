@@ -92,13 +92,23 @@ void fridge_strip_format_sensors(char out[16], bool valid, float temp_c,
 #define FRIDGE_STRIP_ICON_DISCONNECT (1u << 0)  // session down
 #define FRIDGE_STRIP_ICON_STALE      (1u << 1)  // data older than 12 h
 #define FRIDGE_STRIP_ICON_LOWBATT    (1u << 2)  // battery under threshold
+#define FRIDGE_STRIP_ICON_CHARGING   (1u << 3)  // battery on charge
+
+// "78%": the battery's charge level while charging, drawn right
+// after the charging icon (stage 3.14, user 2026-12-01). pct is
+// clamped to 100. out holds 4 chars + NUL.
+void fridge_strip_format_batt(char out[5], unsigned pct);
 
 typedef struct {
     const char *clock;    // fridge_strip_format_clock output, NULL = blank
     const char *sensors;  // fridge_strip_format_sensors output, NULL = blank
     const char *date;     // fridge_strip_format_date output, NULL = blank
-    unsigned icons;       // FRIDGE_STRIP_ICON_* bitmask; at most three
-                          // show, in disconnect / stale / low-battery order
+    const char *batt;     // fridge_strip_format_batt output, drawn after
+                          // the charging icon; NULL = icon without text
+    unsigned icons;       // FRIDGE_STRIP_ICON_* bitmask. Display policy
+                          // (in the composer): faults first — disconnect,
+                          // stale, low battery — then charging; at most
+                          // three show; charging suppresses low battery.
 } fridge_strip_content_t;
 
 // The sidebar band: a 40 px wide, 480 row bitmap the e-ink seam

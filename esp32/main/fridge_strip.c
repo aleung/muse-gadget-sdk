@@ -79,6 +79,7 @@ bool fridge_strip_manifest_noted(void) {
 #define PCF85063_REG_TIME 0x04
 #define SHTC3_ADDR 0x70
 #define AXP_ADDR 0x34
+#define AXP_REG_STATUS2 0x01  // [7:5] charge state, 001 = charging
 #define AXP_REG_BAT_PCT 0xA4
 #define AXP_REG_VBAT_H 0x34
 
@@ -137,20 +138,26 @@ static bool shtc3_read(float *temp_c, float *rh_pct) {
 }
 
 // The board file's own battery reading (board_waveshare_s3_epaper_397.c
-// read_power): SoC from 0xA4, VBAT as 13-bit millivolts over 0x34/0x35.
+// read_power): SoC from 0xA4, VBAT as 13-bit millivolts over 0x34/0x35,
+// charge state from STATUS2 [7:5] (001 = charging, stage 3.14).
 // A battery counts as fitted only when both readings are in range —
 // with none fitted the gauge reports neither.
-static bool battery_read(int *soc_out) {
-    uint8_t reg, soc, hi, lo;
+static bool battery_read(int *soc_out, bool *charging_out) {
+    uint8_t reg, soc, hi, lo, status2;
     reg = AXP_REG_BAT_PCT;
     if (!ws397_i2c_transmit_receive(AXP_ADDR, &reg, 1, &soc, 1)) return false;
     reg = AXP_REG_VBAT_H;
     if (!ws397_i2c_transmit_receive(AXP_ADDR, &reg, 1, &hi, 1)) return false;
     reg = (uint8_t)(AXP_REG_VBAT_H + 1);
     if (!ws397_i2c_transmit_receive(AXP_ADDR, &reg, 1, &lo, 1)) return false;
+    reg = AXP_REG_STATUS2;
+    if (!ws397_i2c_transmit_receive(AXP_ADDR, &reg, 1, &status2, 1)) {
+        return false;
+    }
     unsigned mv = ((unsigned)(hi & 0x1F) << 8) | lo;
     if (soc > 100 || mv < 2500 || mv > 5000) return false;
     *soc_out = soc;
+    *charging_out = ((status2 >> 5) & 0x07) == 0x01;
     return true;
 }
 
@@ -194,6 +201,7 @@ static void fridge_strip_task(void *arg) {
     bool sensors_valid = false;
     float temp_c = 0, rh_pct = 0;
     bool batt_present = false;
+    bool batt_charging = false;
     int batt_soc = 100;
     int64_t next_sensor_us = 0;  // read on the first pass
     int64_t next_rtc_check_us = esp_timer_get_time() + STRIP_RTC_CHECK_US;
@@ -224,8 +232,12 @@ static void fridge_strip_task(void *arg) {
                 sensors_valid = true;
             }
             int soc;
-            batt_present = battery_read(&soc);
-            if (batt_present) batt_soc = soc;
+            bool charging;
+            batt_present = battery_read(&soc, &charging);
+            if (batt_present) {
+                batt_soc = soc;
+                batt_charging = charging;
+            }
         }
 
         // Keep the RTC honest from the SNTP-disciplined clock, so the
@@ -273,10 +285,21 @@ static void fridge_strip_task(void *arg) {
         if (batt_present && batt_soc < LOW_BATT_PCT) {
             icons |= FRIDGE_STRIP_ICON_LOWBATT;
         }
+        // Charging (stage 3.14): the icon plus the charge level,
+        // only while the PMIC reports charging; the composer
+        // suppresses the low-battery icon in that state.
+        char batt_text[5];
+        const char *batt_seg = NULL;
+        if (batt_present && batt_charging) {
+            icons |= FRIDGE_STRIP_ICON_CHARGING;
+            fridge_strip_format_batt(batt_text, (unsigned)batt_soc);
+            batt_seg = batt_text;
+        }
         fridge_strip_content_t content = {
             .clock = clock_text,
             .sensors = sensors_valid ? sensors_text : NULL,
             .date = synced ? date_text : NULL,
+            .batt = batt_seg,
             .icons = icons,
         };
         fridge_strip_compose(&content, s_band);

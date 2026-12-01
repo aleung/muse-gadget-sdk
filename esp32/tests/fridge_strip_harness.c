@@ -135,6 +135,17 @@ static void test_format(void) {
     CHECK(strcmp(buf, "0.0\x01" " 0%") == 0);
     fridge_strip_format_sensors(buf, false, 23.5f, 48.0f);
     CHECK(buf[0] == '\0');
+
+    fridge_strip_format_batt(buf, 0);
+    CHECK(strcmp(buf, "0%") == 0);
+    fridge_strip_format_batt(buf, 5);
+    CHECK(strcmp(buf, "5%") == 0);
+    fridge_strip_format_batt(buf, 78);
+    CHECK(strcmp(buf, "78%") == 0);
+    fridge_strip_format_batt(buf, 100);
+    CHECK(strcmp(buf, "100%") == 0);
+    fridge_strip_format_batt(buf, 140);  // clamped
+    CHECK(strcmp(buf, "100%") == 0);
 }
 
 // Counts black pixels in the band, optionally restricted to a
@@ -208,6 +219,46 @@ static void test_compose(void) {
     // NULL content composes the separator-only band.
     fridge_strip_compose(NULL, band);
     CHECK(band_ink(band, 0, 480) == 464);
+
+    // Charging (stage 3.14): the icon draws, and the percentage
+    // text beside it adds ink.
+    static uint8_t band2[480][5];
+    fridge_strip_content_t chg = {.icons = FRIDGE_STRIP_ICON_CHARGING};
+    fridge_strip_compose(&chg, band);
+    unsigned chg_ink = band_ink(band, 0, 480);
+    CHECK(chg_ink > 464 + 100);
+    fridge_strip_content_t chg_pct = {.icons = FRIDGE_STRIP_ICON_CHARGING,
+                                      .batt = "78%"};
+    fridge_strip_compose(&chg_pct, band2);
+    CHECK(band_ink(band2, 0, 480) > chg_ink + 50);
+    // Charging suppresses low battery: adding the LOWBATT bit to a
+    // charging band changes nothing.
+    fridge_strip_content_t chg_low = {
+        .icons = FRIDGE_STRIP_ICON_CHARGING | FRIDGE_STRIP_ICON_LOWBATT,
+        .batt = "78%"};
+    fridge_strip_compose(&chg_low, band);
+    CHECK(memcmp(band, band2, sizeof(band)) == 0);
+    // All four bits: faults first, charging last, cap three — the
+    // band equals disconnect + stale + charging (low suppressed).
+    fridge_strip_content_t all = {.icons = FRIDGE_STRIP_ICON_DISCONNECT |
+                                           FRIDGE_STRIP_ICON_STALE |
+                                           FRIDGE_STRIP_ICON_LOWBATT |
+                                           FRIDGE_STRIP_ICON_CHARGING,
+                                  .batt = "78%"};
+    fridge_strip_compose(&all, band);
+    fridge_strip_content_t three = {.icons = FRIDGE_STRIP_ICON_DISCONNECT |
+                                             FRIDGE_STRIP_ICON_STALE |
+                                             FRIDGE_STRIP_ICON_CHARGING,
+                                    .batt = "78%"};
+    fridge_strip_compose(&three, band2);
+    CHECK(memcmp(band, band2, sizeof(band)) == 0);
+    // The batt text is ignored when the charging icon is not set.
+    fridge_strip_content_t stray = {.icons = FRIDGE_STRIP_ICON_STALE,
+                                    .batt = "78%"};
+    fridge_strip_compose(&stray, band);
+    fridge_strip_content_t stale_only = {.icons = FRIDGE_STRIP_ICON_STALE};
+    fridge_strip_compose(&stale_only, band2);
+    CHECK(memcmp(band, band2, sizeof(band)) == 0);
 }
 
 int main(void) {

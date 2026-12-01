@@ -176,6 +176,16 @@ void fridge_strip_format_sensors(char out[16], bool valid, float temp_c,
     *p = '\0';
 }
 
+void fridge_strip_format_batt(char out[5], unsigned pct) {
+    if (pct > 100) pct = 100;
+    char *p = out;
+    if (pct >= 100) *p++ = '1';
+    if (pct >= 10) *p++ = (char)('0' + (pct / 10) % 10);
+    *p++ = (char)('0' + pct % 10);
+    *p++ = '%';
+    *p = '\0';
+}
+
 // ---- The composer -------------------------------------------------------------
 
 // The strip is composed in "reading space" — a 480x30 canvas whose +x
@@ -274,6 +284,8 @@ static void canvas_text(uint8_t canvas[CANVAS_H][CANVAS_ROW_BYTES], int x,
 #define ICON_W_DISCONNECT 23
 #define ICON_W_STALE 25
 #define ICON_W_LOWBATT 36
+#define ICON_W_CHARGING 23
+#define BATT_TEXT_GAP 2  // px between the charging icon and its "78%"
 
 static const uint64_t ICON_DISCONNECT[30] = {
     0x000000ULL,
@@ -374,6 +386,43 @@ static const uint64_t ICON_LOWBATT[30] = {
     0x000000000ULL,
 };
 
+// Charging: the user's design sheet of 2026-12-01 (battery outline
+// with a lightning bolt), extracted cell-for-cell like the others;
+// archived in icon-bitmaps.json. Only this icon was adopted from
+// that sheet — the three existing icons stay as they were (user).
+static const uint64_t ICON_CHARGING[30] = {
+    0x000000ULL,
+    0x000000ULL,
+    0x000000ULL,
+    0x000000ULL,
+    0x000000ULL,
+    0x000000ULL,
+    0x000200ULL,
+    0x000600ULL,
+    0x000400ULL,
+    0x1fddf0ULL,
+    0x203c08ULL,
+    0x203c08ULL,
+    0x20780eULL,
+    0x20780eULL,
+    0x20ff8eULL,
+    0x21ff0eULL,
+    0x201e0eULL,
+    0x201e0eULL,
+    0x203c08ULL,
+    0x203808ULL,
+    0x1fb3f0ULL,
+    0x002000ULL,
+    0x004000ULL,
+    0x004000ULL,
+    0x000000ULL,
+    0x000000ULL,
+    0x000000ULL,
+    0x000000ULL,
+    0x000000ULL,
+    0x000000ULL,
+};
+
 static void icon_blit(uint8_t cv[CANVAS_H][CANVAS_ROW_BYTES], int x,
                       const uint64_t *rows, int w) {
     for (int r = 0; r < CANVAS_H; r++) {
@@ -393,6 +442,10 @@ static void icon_stale(uint8_t cv[CANVAS_H][CANVAS_ROW_BYTES], int x) {
 
 static void icon_lowbatt(uint8_t cv[CANVAS_H][CANVAS_ROW_BYTES], int x) {
     icon_blit(cv, x, ICON_LOWBATT, ICON_W_LOWBATT);
+}
+
+static void icon_charging(uint8_t cv[CANVAS_H][CANVAS_ROW_BYTES], int x) {
+    icon_blit(cv, x, ICON_CHARGING, ICON_W_CHARGING);
 }
 
 // ---- Composition -----------------------------------------------------------------
@@ -427,30 +480,48 @@ void fridge_strip_compose(
         // Icons as one group, dynamically centered between the left
         // and right texts so the whitespace on both sides is equal,
         // however many icons are showing (user, 2026-11-18).
-        int group_w = 0, n_icons = 0;
-        if (content->icons & FRIDGE_STRIP_ICON_DISCONNECT) {
-            group_w += ICON_W_DISCONNECT; n_icons++;
+        // Display policy (user, 2026-12-01): faults first, charging
+        // last; at most three show; charging suppresses low battery —
+        // the percentage beside it says more than the warning would,
+        // and a battery on charge is not an emergency.
+        bool show_disc = (content->icons & FRIDGE_STRIP_ICON_DISCONNECT);
+        bool show_stale = (content->icons & FRIDGE_STRIP_ICON_STALE);
+        bool show_low = (content->icons & FRIDGE_STRIP_ICON_LOWBATT);
+        bool show_chg = (content->icons & FRIDGE_STRIP_ICON_CHARGING);
+        if (show_chg) show_low = false;
+        int n_icons = (show_disc ? 1 : 0) + (show_stale ? 1 : 0)
+                    + (show_low ? 1 : 0) + (show_chg ? 1 : 0);
+        if (n_icons > 3) {  // unreachable while charging suppresses
+            show_chg = false;  // low battery; keep the cap honest
+            n_icons = 3;
         }
-        if (content->icons & FRIDGE_STRIP_ICON_STALE) {
-            group_w += ICON_W_STALE; n_icons++;
-        }
-        if (content->icons & FRIDGE_STRIP_ICON_LOWBATT) {
-            group_w += ICON_W_LOWBATT; n_icons++;
-        }
+        const char *batt = show_chg ? content->batt : NULL;
+        int group_w = 0;
+        if (show_disc) group_w += ICON_W_DISCONNECT;
+        if (show_stale) group_w += ICON_W_STALE;
+        if (show_low) group_w += ICON_W_LOWBATT;
+        if (show_chg) group_w += ICON_W_CHARGING;
         if (n_icons > 1) group_w += ICON_GAP * (n_icons - 1);
+        if (batt) group_w += BATT_TEXT_GAP + text_width(batt);
         int ix = lx + (right_start - lx - group_w) / 2;
         if (ix < lx) ix = lx;
-        if (content->icons & FRIDGE_STRIP_ICON_DISCONNECT) {
+        if (show_disc) {
             icon_disconnect(canvas, ix);
             ix += ICON_W_DISCONNECT + ICON_GAP;
         }
-        if (content->icons & FRIDGE_STRIP_ICON_STALE) {
+        if (show_stale) {
             icon_stale(canvas, ix);
             ix += ICON_W_STALE + ICON_GAP;
         }
-        if (content->icons & FRIDGE_STRIP_ICON_LOWBATT) {
+        if (show_low) {
             icon_lowbatt(canvas, ix);
             ix += ICON_W_LOWBATT + ICON_GAP;
+        }
+        if (show_chg) {
+            icon_charging(canvas, ix);
+            if (batt) canvas_text(canvas, ix + ICON_W_CHARGING
+                                              + BATT_TEXT_GAP,
+                                  batt);
         }
     }
     // Rotate into band space: canvas (cx, cy) -> band (36 - cy, cx),
