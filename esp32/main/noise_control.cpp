@@ -60,6 +60,7 @@ extern "C" {
 #if CONFIG_MUSE_ENABLED
 extern "C" {
 #include "muse_state.h"
+#include "muse_battery.h"
 }
 #endif
 }
@@ -1772,6 +1773,29 @@ extern "C" cJSON *noise_ctrl_device_health_json(bool for_bug_report) {
                           charging ? charging : cJSON_CreateNull());
     cJSON_AddItemToObject(metrics, "usb_power",
                           usb_power ? usb_power : cJSON_CreateNull());
+#if CONFIG_MUSE_ENABLED
+    /* Stage 3.15 (fridge power attribution): surface the battery module's
+     * own accounting so drain can be attributed without a bench meter:
+     * how much of the battery run the CPU was allowed to light-sleep
+     * (resting), how much it actually slept, and which power locks kept
+     * it awake longest. The *_pm fields are per-mille of the battery run. */
+    {
+        muse_battery_t batt;
+        muse_battery_read(&batt);
+        cJSON *bs = cJSON_CreateObject();
+        if (bs) {
+            cJSON_AddBoolToObject(bs, "running", batt.running);
+            cJSON_AddNumberToObject(bs, "secs", (double)batt.secs);
+            cJSON_AddNumberToObject(bs, "screen_off_pm", batt.screen_off_pm);
+            cJSON_AddNumberToObject(bs, "resting_pm", batt.resting_pm);
+            cJSON_AddNumberToObject(bs, "slept_pm", batt.slept_pm);
+            cJSON_AddNumberToObject(bs, "sleeps", batt.sleeps);
+            cJSON_AddNumberToObject(bs, "busy_pm", batt.busy_pm);
+            cJSON_AddStringToObject(bs, "awake_locks", batt.awake);
+            cJSON_AddItemToObject(metrics, "batt_stats", bs);
+        }
+    }
+#endif
     cJSON_AddItemToObject(health, "metrics", metrics);
 #if CONFIG_HOMEHUB_TUNNEL
     cJSON_AddBoolToObject(health, "tunnel_connected", noise_tunnel_is_connected());
