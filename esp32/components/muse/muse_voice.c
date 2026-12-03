@@ -621,7 +621,12 @@ static const char *not_ready_reason(void)
     }
 }
 
-static volatile bool s_resting;
+/* Resting until the voice task proves otherwise: it rewrites this
+ * continuously while it runs, so voice boards see no change. On boards
+ * where voice never starts (no audio/mic hooks, e.g. display-only), the
+ * task never runs and the flag must not read "busy" forever — the power
+ * gate in muse_input.c would never allow display pause / light sleep. */
+static volatile bool s_resting = true;
 
 /*
  * Asleep on battery with nothing to do: power the codecs down (the loop rests

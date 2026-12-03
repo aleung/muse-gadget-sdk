@@ -795,13 +795,18 @@ extern "C" void muse_eink_strip_update(const uint8_t *band)
 {
     if (!band || !s_strip_mutex) return;
     xSemaphoreTake(s_strip_mutex, portMAX_DELAY);
+    bool changed = false;
     if (!s_strip_valid || memcmp(s_strip_band, band, sizeof(s_strip_band)) != 0) {
         memcpy(s_strip_band, band, sizeof(s_strip_band));
         s_strip_valid = true;
         s_strip_pending = true;
+        changed = true;
     }
     xSemaphoreGive(s_strip_mutex);
-    if (s_task) xTaskNotifyGive(s_task);
+    /* Wake the UI task only when a band actually changed: while the UI is
+     * paused it parks on portMAX_DELAY, and this notify is what lets the
+     * sidebar clock tick (about once a minute) without a polling loop. */
+    if (changed && s_task) xTaskNotifyGive(s_task);
 }
 
 /* UI task only. */
@@ -1011,14 +1016,17 @@ static void ui_task(void *arg)
         TickType_t now_ticks = xTaskGetTickCount();
         TickType_t wait = (TickType_t)(next_frame - now_ticks) <= frame ? next_frame - now_ticks : 0;
         /* Asleep, a button wakes Muse without telling this task: look again
-         * every 200 ms. Paused, display_pause(false) notifies. */
+         * every 200 ms. Paused, display_pause(false) and a changed sidebar
+         * band (muse_eink_strip_update) notify. */
         ulTaskNotifyTake(pdTRUE, s_paused ? portMAX_DELAY : s_dark ? pdMS_TO_TICKS(200) : wait);
-        if (s_paused) continue;
 #if CONFIG_HOMEHUB_FRIDGE_FRAME_PULL
         /* The sidebar ticks even while the UI sleeps: its clock is the
-         * gadget's proof of life. A no-op unless a band changed. */
+         * gadget's proof of life. A no-op unless a band changed. Applied
+         * before the paused check so a paused UI still paints band changes
+         * on the strip task's notify, then parks again. */
         strip_apply();
 #endif
+        if (s_paused) continue;
         float now = (float)esp_timer_get_time() / 1e6f;
 
         /* Asleep: one clean refresh of what's showing, then nothing until awake. */
