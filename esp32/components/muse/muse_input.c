@@ -82,6 +82,8 @@ static const char *TAG = "muse_input";
 #define POWER_MS 2000          /* refresh battery */
 #define REST_POWER_MS 10000    /* ... while paused */
 #define WIFI_NAP_MS (2 * 60 * 1000)   /* low power this long: Wi-Fi off until it ends */
+#define NAP_WAKE_EVERY_MS (30 * 60 * 1000)  /* napping: rejoin this often to resync */
+#define NAP_WAKE_HOLD_MS (90 * 1000)        /* ... and stay joined this long */
 #define DOUBLE_TICKS 35        /* 350 ms: a second aux press within this toggles phone setup */
 
 #define GOODBYE_MS 1500        /* let the goodbye animation play */
@@ -582,11 +584,19 @@ static bool update_power(void)
  * power arrives; meanwhile nothing reaches the device over the network.
  * Not while a voice note recorded offline waits to go (for a while). Returns
  * true while napping.
+ *
+ * A nap would otherwise last until the next touch, leaving pulled content
+ * (and the device itself) unreachable for hours, so every
+ * NAP_WAKE_EVERY_MS of nap the device rejoins for NAP_WAKE_HOLD_MS — long
+ * enough to resync — and then naps again. The window costs seconds of
+ * radio per half hour.
  */
 static bool update_wifi_nap(TickType_t now, bool paused)
 {
     static TickType_t low_since;
     static bool napping;
+    static TickType_t cycle_since;  /* start of the current nap / window phase */
+    static bool in_window;
     if (!s_cpu_low) {
         low_since = now;
     }
@@ -596,10 +606,23 @@ static bool update_wifi_nap(TickType_t now, bool paused)
     }
     bool nap = paused && !muse_voice_notes_waiting()
                && (s_nap_now || (s_cpu_low && now - low_since >= pdMS_TO_TICKS(WIFI_NAP_MS)));
-    if (nap != napping) {
-        napping = nap;
-        ESP_LOGI(TAG, "Wi-Fi %s", nap ? "napping" : "waking");
-        muse_wifi_nap(nap);
+    if (!nap) {
+        in_window = false;
+    } else if (napping && !in_window
+               && now - cycle_since >= pdMS_TO_TICKS(NAP_WAKE_EVERY_MS)) {
+        in_window = true;
+        cycle_since = now;
+        ESP_LOGI(TAG, "Wi-Fi wake window");
+    } else if (in_window && now - cycle_since >= pdMS_TO_TICKS(NAP_WAKE_HOLD_MS)) {
+        in_window = false;
+        cycle_since = now;
+    }
+    bool effective = nap && !in_window;
+    if (effective != napping) {
+        napping = effective;
+        if (napping) cycle_since = now;
+        ESP_LOGI(TAG, "Wi-Fi %s", napping ? "napping" : "waking");
+        muse_wifi_nap(napping);
     }
     return napping;
 }

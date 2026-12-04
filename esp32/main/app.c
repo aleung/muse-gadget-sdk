@@ -2975,12 +2975,18 @@ void app_run(void) {
         ble_coex_set_active(true);
         ui_set_ble("companion");
 #endif
-#if CONFIG_MUSE_ENABLED && CONFIG_SPIRAM && !CONFIG_MUSE_BOARD_CROWPANEL_ADVANCE_43
+#if CONFIG_MUSE_ENABLED && CONFIG_SPIRAM && !CONFIG_MUSE_BOARD_CROWPANEL_ADVANCE_43 \
+    && !CONFIG_HOMEHUB_FRIDGE_FRAME_PULL
         // Muse may turn on its BLE companion later. The controller needs a
         // 30 KB internal block that TLS and the VM session leave fragmented,
         // so bring the stack up now; it stays silent until advertising is on.
         // The CrowPanel starts it lazily instead, after muse_app_run() has
         // reserved its internal I2S DMA buffers.
+        // The fridge build skips the pre-start: its BLE is phone setup only,
+        // and an enabled controller holds the bt/btLS PM locks forever,
+        // which blocks light sleep on battery. Setup and re-pairing start
+        // the stack on demand (open_setup_window), at the price of the
+        // fragmentation risk above on a long-running device.
         start_ble_setup_server_if_needed();
 #endif
     }
