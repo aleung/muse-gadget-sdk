@@ -38,6 +38,7 @@
 
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_system.h"
 #include "esp_tls.h"
 #include "esp_crt_bundle.h"
 #include "esp_random.h"
@@ -1773,6 +1774,26 @@ extern "C" cJSON *noise_ctrl_device_health_json(bool for_bug_report) {
                           charging ? charging : cJSON_CreateNull());
     cJSON_AddItemToObject(metrics, "usb_power",
                           usb_power ? usb_power : cJSON_CreateNull());
+    /* Stage 3.17 (fridge diagnostics): why this boot happened. The reset
+     * reason is kept in the RTC register across the reset itself, so a
+     * board that reboots unattended on battery (brownout vs panic vs
+     * watchdog) names its own cause at the next health read. */
+    {
+        static const char *const names[] = {
+            "UNKNOWN", "POWERON", "EXT", "SW", "PANIC", "INT_WDT",
+            "TASK_WDT", "WDT", "DEEPSLEEP", "BROWNOUT", "SDIO",
+        };
+        esp_reset_reason_t rr = esp_reset_reason();
+        char buf[24];
+        const char *name;
+        if (rr >= 0 && rr < (esp_reset_reason_t)(sizeof(names) / sizeof(names[0]))) {
+            name = names[rr];
+        } else {
+            snprintf(buf, sizeof(buf), "OTHER_%d", (int)rr);
+            name = buf;
+        }
+        cJSON_AddStringToObject(metrics, "reset_reason", name);
+    }
 #if CONFIG_MUSE_ENABLED
     /* Stage 3.15 (fridge power attribution): surface the battery module's
      * own accounting so drain can be attributed without a bench meter:
