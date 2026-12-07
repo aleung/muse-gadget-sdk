@@ -784,6 +784,8 @@ static bool present_image(void)
  * and re-applied after every full present, which overwrites the band
  * with the frame's own left edge. Bands are the framebuffer's leftmost
  * 40 px: 480 rows of 5 bytes. */
+#define STRIP_FULL_EVERY 60   /* band applies between full-frame cleans */
+
 static SemaphoreHandle_t s_strip_mutex;
 static uint8_t s_strip_band[480 * 5];
 static uint8_t s_strip_applied[480 * 5];
@@ -835,7 +837,21 @@ static void strip_apply(void)
     for (int y = 0; y < rows; y++) {
         memcpy(fb + (size_t)y * row_bytes + 95, band + (size_t)y * 5, 5);
     }
-    s_display.displayWindow(760, 0, 40, (uint16_t)rows);
+    /* The windowed path is Fast-only in the SSD1677 driver — there is no
+     * full waveform for a region — so the band accrues ghosting from its
+     * once-a-minute diff updates and the clock glyphs blur over days
+     * (user report, 2026-12-04). Every STRIP_FULL_EVERY-th apply goes out
+     * as a full-frame FULL_REFRESH instead: the band is already composited
+     * into the framebuffer above, so the full waveform scrubs the band
+     * along with the frame (the fallback recorded when this item was
+     * queued). At the band's ~1/min cadence that is about one clean an
+     * hour; the cost is one ~2 s full-panel flash an hour. */
+    static unsigned s_strip_apply_count;
+    if (++s_strip_apply_count % STRIP_FULL_EVERY == 0) {
+        s_display.displayBuffer(EInkDisplay::FULL_REFRESH);
+    } else {
+        s_display.displayWindow(760, 0, 40, (uint16_t)rows);
+    }
     /* Bookkeeping: this build is single-buffer (the muse component
      * defines EINK_DISPLAY_SINGLE_BUFFER_MODE), so the driver diffs
      * the window against the controller's RED plane — which a full

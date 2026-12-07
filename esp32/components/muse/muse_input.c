@@ -81,7 +81,7 @@ static const char *TAG = "muse_input";
 #define NAP_WAIT_MS 10000      /* ... and Wi-Fi napping */
 #define POWER_MS 2000          /* refresh battery */
 #define REST_POWER_MS 10000    /* ... while paused */
-#define WIFI_NAP_MS (2 * 60 * 1000)   /* low power this long: Wi-Fi off until it ends */
+#define WIFI_NAP_MS (10 * 60 * 1000)  /* low power this long: Wi-Fi off until it ends (fridge 3.19: 2 -> 10 min, so an evening of intermittent inventory reports — user-measured gaps up to ~6 min — stays joined and every content push lands on screen at once) */
 #define NAP_WAKE_EVERY_MS (30 * 60 * 1000)  /* napping: rejoin this often to resync */
 #define NAP_WAKE_HOLD_MS (90 * 1000)        /* ... and stay joined this long */
 #define DOUBLE_TICKS 35        /* 350 ms: a second aux press within this toggles phone setup */
