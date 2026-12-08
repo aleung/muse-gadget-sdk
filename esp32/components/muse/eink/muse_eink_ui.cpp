@@ -763,15 +763,13 @@ static bool present_image(void)
     static unsigned s_image_present_count = FRIDGE_IMAGE_CLEAN_EVERY - 1;
     bool clean = ++s_image_present_count % FRIDGE_IMAGE_CLEAN_EVERY == 0;
     if (clean) note_full_refresh();
+    /* Stage 3.21: entered/exited markers around the panel write, so a
+     * boot that dies inside the present is distinguishable from one
+     * that never got here (see muse_boot_diag.h). */
+    muse_boot_diag_stage(MUSE_BOOT_STAGE_PRESENTING);
     s_display.displayBuffer(clean ? EInkDisplay::FULL_REFRESH
                                   : EInkDisplay::FAST_REFRESH);
-    /* Stage 3.20: first pulled frame on the panel — the last boot stage
-     * the hang forensics record (see muse_boot_diag.h). */
-    static bool s_first_frame;
-    if (!s_first_frame) {
-        s_first_frame = true;
-        muse_boot_diag_stage(MUSE_BOOT_STAGE_FRAME);
-    }
+    muse_boot_diag_stage(MUSE_BOOT_STAGE_PRESENTED);
 #else
     if (planes && s_display.displayGrayscaleBase(freeink::GrayscaleMode::Absolute)) {
         s_display.copyGrayscaleBuffers(planes, planes + fb_len);
@@ -1061,6 +1059,11 @@ static void ui_task(void *arg)
          * every 200 ms. Paused, display_pause(false) and a changed sidebar
          * band (muse_eink_strip_update) notify. */
         ulTaskNotifyTake(pdTRUE, s_paused ? portMAX_DELAY : s_dark ? pdMS_TO_TICKS(200) : wait);
+        /* Stage 3.21: UI-task heartbeat for the boot forensics — the
+         * boot animation's blinking dots are this loop cycling; if the
+         * loop stops, the heartbeat the next boot snapshots stops with
+         * it (see muse_boot_diag.h). Throttled inside. */
+        muse_boot_diag_ui_beat();
 #if CONFIG_HOMEHUB_FRIDGE_FRAME_PULL
         /* The sidebar ticks even while the UI sleeps: its clock is the
          * gadget's proof of life. A no-op unless a band changed. Applied

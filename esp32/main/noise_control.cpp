@@ -1807,7 +1807,8 @@ extern "C" cJSON *noise_ctrl_device_health_json(bool for_bug_report) {
             "TASK_WDT", "WDT", "DEEPSLEEP", "BROWNOUT", "SDIO",
         };
         static const char *const stages[] = {
-            "started", "ui_up", "wifi_up", "frame",
+            "started", "ui_up", "wifi_up", "manifest", "frame_fetched",
+            "presenting", "presented",
         };
         int prr = muse_boot_diag_prev_reset_reason();
         if (prr >= 0) {
@@ -1829,6 +1830,22 @@ extern "C" cJSON *noise_ctrl_device_health_json(bool for_bug_report) {
             cJSON_AddStringToObject(metrics, "prev_boot_stage", stages[ps]);
         } else {
             cJSON_AddItemToObject(metrics, "prev_boot_stage",
+                                  cJSON_CreateNull());
+        }
+        /* Stage 3.21: the previous boot's last pull failure and how
+         * long its UI task kept cycling (see muse_boot_diag.h). */
+        const char *pf = muse_boot_diag_prev_fail();
+        if (pf) {
+            cJSON_AddStringToObject(metrics, "prev_pull_fail", pf);
+        } else {
+            cJSON_AddItemToObject(metrics, "prev_pull_fail",
+                                  cJSON_CreateNull());
+        }
+        int pui = muse_boot_diag_prev_ui_alive_s();
+        if (pui >= 0) {
+            cJSON_AddNumberToObject(metrics, "prev_ui_alive_s", pui);
+        } else {
+            cJSON_AddItemToObject(metrics, "prev_ui_alive_s",
                                   cJSON_CreateNull());
         }
     }

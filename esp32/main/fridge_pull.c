@@ -86,6 +86,7 @@
 #include "fridge_strip.h"
 #include "fridge_views.h"
 #include "image_fetch.h"
+#include "muse_boot_diag.h"
 #include "muse_settings.h"
 #include "noise_control.h"
 
@@ -480,6 +481,8 @@ static bool fridge_pull_refresh_manifest(void) {
     char *text = fridge_fetch_vm_text(CONFIG_HOMEHUB_FRIDGE_VIEWS_PATH,
                                       &len, &diag);
     if (!text) {
+        muse_boot_diag_fail(diag.transport ? "manifest_transport"
+                                           : "manifest_reply");
         if (diag.transport) {
             ESP_LOGW(TAG, "view manifest fetch failed: request round %d: "
                      "status %d, req %lld, prev_outstanding %d, "
@@ -506,6 +509,7 @@ static bool fridge_pull_refresh_manifest(void) {
     bool have_meta = ok && fridge_manifest_parse_meta(text, len, &meta);
     free(text);
     if (!ok) {
+        muse_boot_diag_fail("manifest_parse");
         ESP_LOGW(TAG, "view manifest unusable: parse failed on %u B; "
                  "keeping %u view(s)", (unsigned)len, s_views.count);
         return false;
@@ -533,6 +537,7 @@ static bool fridge_pull_refresh_manifest(void) {
     }
     ESP_LOGI(TAG, "view manifest: %u view(s); current %u: %s", s_views.count,
              s_view_index + 1, s_views.paths[s_view_index]);
+    muse_boot_diag_stage(MUSE_BOOT_STAGE_MANIFEST);
     return true;
 }
 
@@ -559,10 +564,12 @@ static void fridge_pull_done(const image_fetch_result_t *r, void *user) {
         ESP_LOGI(TAG, "frame drawn: %s %dx%d (1/%d), %u bytes in %d ms",
                  r->format, r->width, r->height, r->scale,
                  (unsigned)r->bytes, r->ms);
+        muse_boot_diag_stage(MUSE_BOOT_STAGE_FRAME_FETCHED);
     } else {
         ESP_LOGW(TAG, "frame fetch failed: %s: %s",
                  r->code ? r->code : "error",
                  r->message ? r->message : "unknown");
+        muse_boot_diag_fail(r->code ? r->code : "frame_fetch");
     }
     atomic_store(&s_result_ok, r->ok);
     atomic_fetch_add(&s_result_seq, 1);
