@@ -28,6 +28,7 @@ if(CONFIG_MUSE_ENABLED)
         "muse_console.c"
         "muse_state.c"
         "muse_battery.c"
+        "muse_boot_diag.c"
         "muse_audio.c"
         "muse_pmu.c"
         "muse_input.c"

@@ -24,6 +24,7 @@
 #include "muse_battery.h"
 #include "muse_board.h"
 #include "muse_ble.h"
+#include "muse_boot_diag.h"
 #include "muse_chat.h"
 #include "muse_input.h"
 #include "muse_settings.h"
@@ -73,6 +74,9 @@ void muse_app_run(const muse_board_t *board)
     ESP_LOGI(TAG, "board: %s", board->name);
     ESP_ERROR_CHECK(board->init());
     ESP_ERROR_CHECK(muse_settings_init());
+    /* Stage 3.20: snapshot the previous boot's reset reason and stage
+     * trail before anything can overwrite them (see muse_boot_diag.h). */
+    muse_boot_diag_early();
     muse_settings_set_listener(on_setting);
     muse_state_init();
 #if CONFIG_MUSE_BOARD_SENSECAP_WATCHER || CONFIG_MUSE_LATEST_REPLY
@@ -93,6 +97,7 @@ void muse_app_run(const muse_board_t *board)
     muse_video_wifi_start();
 #endif
     ESP_ERROR_CHECK(muse_ui_start());
+    muse_boot_diag_stage(MUSE_BOOT_STAGE_UI_UP);
     ESP_LOGI(TAG, "UI built: free internal %u", (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 
     QueueHandle_t q = xQueueCreate(16, sizeof(muse_input_event_t));
@@ -114,6 +119,7 @@ void muse_app_run(const muse_board_t *board)
     muse_hatch_start();
     /* Home Link owns the radios; these just hand it the saved settings. */
     muse_wifi_apply();
+    muse_boot_diag_stage(MUSE_BOOT_STAGE_WIFI_UP);
     muse_ble_apply();
     ESP_LOGI(TAG, "ready: free heap %u internal, %u psram",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),

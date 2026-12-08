@@ -62,6 +62,7 @@ extern "C" {
 extern "C" {
 #include "muse_state.h"
 #include "muse_battery.h"
+#include "muse_boot_diag.h"
 }
 #endif
 }
@@ -1795,6 +1796,42 @@ extern "C" cJSON *noise_ctrl_device_health_json(bool for_bug_report) {
         cJSON_AddStringToObject(metrics, "reset_reason", name);
     }
 #if CONFIG_MUSE_ENABLED
+    /* Stage 3.20 (fridge diagnostics): the previous boot's reset reason
+     * and how far that boot got, snapshotted at this boot's start (see
+     * muse_boot_diag.h). reset_reason above is overwritten by the power
+     * cut that rescues a hung boot; these survive it. Null until the
+     * first boot on this firmware leaves a trail. */
+    {
+        static const char *const names[] = {
+            "UNKNOWN", "POWERON", "EXT", "SW", "PANIC", "INT_WDT",
+            "TASK_WDT", "WDT", "DEEPSLEEP", "BROWNOUT", "SDIO",
+        };
+        static const char *const stages[] = {
+            "started", "ui_up", "wifi_up", "frame",
+        };
+        int prr = muse_boot_diag_prev_reset_reason();
+        if (prr >= 0) {
+            char buf[24];
+            const char *name;
+            if (prr < (int)(sizeof(names) / sizeof(names[0]))) {
+                name = names[prr];
+            } else {
+                snprintf(buf, sizeof(buf), "OTHER_%d", prr);
+                name = buf;
+            }
+            cJSON_AddStringToObject(metrics, "prev_reset_reason", name);
+        } else {
+            cJSON_AddItemToObject(metrics, "prev_reset_reason",
+                                  cJSON_CreateNull());
+        }
+        int ps = muse_boot_diag_prev_stage();
+        if (ps >= 0 && ps < (int)(sizeof(stages) / sizeof(stages[0]))) {
+            cJSON_AddStringToObject(metrics, "prev_boot_stage", stages[ps]);
+        } else {
+            cJSON_AddItemToObject(metrics, "prev_boot_stage",
+                                  cJSON_CreateNull());
+        }
+    }
     /* Stage 3.15 (fridge power attribution): surface the battery module's
      * own accounting so drain can be attributed without a bench meter:
      * how much of the battery run the CPU was allowed to light-sleep

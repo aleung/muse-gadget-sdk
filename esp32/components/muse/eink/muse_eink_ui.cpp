@@ -53,6 +53,7 @@
 
 extern "C" {
 #include "muse_ble.h"
+#include "muse_boot_diag.h"
 #include "muse_board.h"
 #include "muse_chat.h"
 #include "muse_console.h"
@@ -110,6 +111,11 @@ static std::atomic<bool> s_need_clean{true};
  * refreshes, with one clean present in every FRIDGE_IMAGE_CLEAN_EVERY
  * as a ghosting backstop (see present_image). */
 #define FRIDGE_IMAGE_CLEAN_EVERY 10
+/* Stage 3.20: the full-refresh cadence is wall-clock, shared by the
+ * frame presents and the sidebar band (see strip_apply): a full present
+ * anywhere restarts the clock everywhere. */
+static int64_t s_last_full_us;
+static inline void note_full_refresh(void) { s_last_full_us = esp_timer_get_time(); }
 #endif
 static std::atomic<uint32_t> s_navigation_epoch{}, s_presented_epoch{};
 
@@ -756,8 +762,16 @@ static bool present_image(void)
      * unconditional FULL_REFRESH here. */
     static unsigned s_image_present_count = FRIDGE_IMAGE_CLEAN_EVERY - 1;
     bool clean = ++s_image_present_count % FRIDGE_IMAGE_CLEAN_EVERY == 0;
+    if (clean) note_full_refresh();
     s_display.displayBuffer(clean ? EInkDisplay::FULL_REFRESH
                                   : EInkDisplay::FAST_REFRESH);
+    /* Stage 3.20: first pulled frame on the panel — the last boot stage
+     * the hang forensics record (see muse_boot_diag.h). */
+    static bool s_first_frame;
+    if (!s_first_frame) {
+        s_first_frame = true;
+        muse_boot_diag_stage(MUSE_BOOT_STAGE_FRAME);
+    }
 #else
     if (planes && s_display.displayGrayscaleBase(freeink::GrayscaleMode::Absolute)) {
         s_display.copyGrayscaleBuffers(planes, planes + fb_len);
@@ -784,7 +798,7 @@ static bool present_image(void)
  * and re-applied after every full present, which overwrites the band
  * with the frame's own left edge. Bands are the framebuffer's leftmost
  * 40 px: 480 rows of 5 bytes. */
-#define STRIP_FULL_EVERY 60   /* band applies between full-frame cleans */
+#define STRIP_FULL_INTERVAL_US (3600LL * 1000000)   /* wall-clock between full-frame cleans */
 
 static SemaphoreHandle_t s_strip_mutex;
 static uint8_t s_strip_band[480 * 5];
@@ -839,15 +853,27 @@ static void strip_apply(void)
     }
     /* The windowed path is Fast-only in the SSD1677 driver — there is no
      * full waveform for a region — so the band accrues ghosting from its
-     * once-a-minute diff updates and the clock glyphs blur over days
-     * (user report, 2026-12-04). Every STRIP_FULL_EVERY-th apply goes out
-     * as a full-frame FULL_REFRESH instead: the band is already composited
-     * into the framebuffer above, so the full waveform scrubs the band
-     * along with the frame (the fallback recorded when this item was
-     * queued). At the band's ~1/min cadence that is about one clean an
-     * hour; the cost is one ~2 s full-panel flash an hour. */
-    static unsigned s_strip_apply_count;
-    if (++s_strip_apply_count % STRIP_FULL_EVERY == 0) {
+     * diff updates and the clock glyphs blur over days (user report,
+     * 2026-12-04). An apply whose last full-frame clean is over an hour
+     * old goes out as a full-frame FULL_REFRESH instead: the band is
+     * already composited into the framebuffer above, so the full
+     * waveform scrubs the band along with the frame.
+     *
+     * Stage 3.19 counted applies (one clean per 60), assuming the band's
+     * ~1/min cadence. Under Wi-Fi nap the strip task only actually runs
+     * inside the wake windows, so unattended the count took ~30 h to
+     * fill while the DU updates kept dribbling — and the panel's static
+     * pixels (expired rows' black fills, the band's blank stretch) drift
+     * grey under DU's non-neutral no-change drive (user reports with
+     * photos, 2026-12-07/08; the found-state strip clock lagged 21 min).
+     * Stage 3.20 puts the clean on wall-clock time instead: the first
+     * apply at or past the hour fires it, nap wake windows included, so
+     * the panel is scrubbed about hourly no matter how it is used. The
+     * cost is one ~2 s full-panel flash an hour, almost always inside a
+     * wake window nobody is watching. */
+    if (s_last_full_us == 0
+        || esp_timer_get_time() - s_last_full_us >= STRIP_FULL_INTERVAL_US) {
+        note_full_refresh();
         s_display.displayBuffer(EInkDisplay::FULL_REFRESH);
     } else {
         s_display.displayWindow(760, 0, 40, (uint16_t)rows);
