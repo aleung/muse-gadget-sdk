@@ -1796,58 +1796,164 @@ extern "C" cJSON *noise_ctrl_device_health_json(bool for_bug_report) {
         cJSON_AddStringToObject(metrics, "reset_reason", name);
     }
 #if CONFIG_MUSE_ENABLED
-    /* Stage 3.20 (fridge diagnostics): the previous boot's reset reason
-     * and how far that boot got, snapshotted at this boot's start (see
-     * muse_boot_diag.h). reset_reason above is overwritten by the power
-     * cut that rescues a hung boot; these survive it. Null until the
-     * first boot on this firmware leaves a trail. */
+    /* Stage 3.20-3.22 (fridge diagnostics): the boot forensics —
+     * the previous boot's record, this boot's start environment and
+     * the 4-boot history ring, all snapshotted into NVS by the boots
+     * themselves (see muse_boot_diag.h). reset_reason above is
+     * overwritten by the power cut that rescues a hung boot; these
+     * survive it. */
     {
         static const char *const names[] = {
             "UNKNOWN", "POWERON", "EXT", "SW", "PANIC", "INT_WDT",
             "TASK_WDT", "WDT", "DEEPSLEEP", "BROWNOUT", "SDIO",
         };
         static const char *const stages[] = {
-            "started", "ui_up", "wifi_up", "manifest", "frame_fetched",
-            "presenting", "presented",
+            "started", "ui_up", "wifi_up", "session_up", "fetch_started",
+            "manifest", "frame_fetched", "presenting", "presented",
         };
-        int prr = muse_boot_diag_prev_reset_reason();
-        if (prr >= 0) {
-            char buf[24];
-            const char *name;
-            if (prr < (int)(sizeof(names) / sizeof(names[0]))) {
-                name = names[prr];
-            } else {
-                snprintf(buf, sizeof(buf), "OTHER_%d", prr);
-                name = buf;
+        auto rr_name = [&](int rr, char *buf, size_t n) -> const char * {
+            if (rr < 0) return NULL;
+            if (rr < (int)(sizeof(names) / sizeof(names[0]))) {
+                return names[rr];
             }
-            cJSON_AddStringToObject(metrics, "prev_reset_reason", name);
-        } else {
-            cJSON_AddItemToObject(metrics, "prev_reset_reason",
-                                  cJSON_CreateNull());
+            snprintf(buf, n, "OTHER_%d", rr);
+            return buf;
+        };
+        auto stage_name = [&](int st) -> const char * {
+            return st >= 0 &&
+                           st < (int)(sizeof(stages) / sizeof(stages[0]))
+                       ? stages[st]
+                       : NULL;
+        };
+        auto num_or_null = [](cJSON *o, const char *k, uint32_t v) {
+            if (v != 0xFFFFFFFFu) {
+                cJSON_AddNumberToObject(o, k, v);
+            } else {
+                cJSON_AddItemToObject(o, k, cJSON_CreateNull());
+            }
+        };
+        auto rec_json = [&](const muse_boot_rec_t *r) -> cJSON * {
+            cJSON *o = cJSON_CreateObject();
+            char buf[24];
+            const char *nm = rr_name(r->rr, buf, sizeof(buf));
+            if (nm) {
+                cJSON_AddStringToObject(o, "rr", nm);
+            } else {
+                cJSON_AddItemToObject(o, "rr", cJSON_CreateNull());
+            }
+            const char *sn = stage_name(r->stage == 0xFF ? -1 : r->stage);
+            if (sn) {
+                cJSON_AddStringToObject(o, "stage", sn);
+            } else {
+                cJSON_AddItemToObject(o, "stage", cJSON_CreateNull());
+            }
+            if (r->fail[0]) {
+                cJSON_AddStringToObject(o, "fail", r->fail);
+            } else {
+                cJSON_AddItemToObject(o, "fail", cJSON_CreateNull());
+            }
+            if (r->p_last[0]) {
+                cJSON_AddStringToObject(o, "p_last", r->p_last);
+            } else {
+                cJSON_AddItemToObject(o, "p_last", cJSON_CreateNull());
+            }
+            num_or_null(o, "ui_s", r->ui_s);
+            num_or_null(o, "pull_s", r->pull_s);
+            num_or_null(o, "pull_start_s", r->pull_start_s);
+            num_or_null(o, "fetch_begin_s", r->fetch_begin_s);
+            num_or_null(o, "wall", r->wall ? r->wall : 0xFFFFFFFFu);
+            num_or_null(o, "free_min", r->free_min);
+            num_or_null(o, "free_last", r->free_last);
+            cJSON *pm = cJSON_CreateObject();
+            if (r->pmic_s1 != 0xFF) {
+                cJSON_AddNumberToObject(pm, "s1", r->pmic_s1);
+            }
+            if (r->pmic_s2 != 0xFF) {
+                cJSON_AddNumberToObject(pm, "s2", r->pmic_s2);
+            }
+            if (r->pmic_mv != 0xFFFF) {
+                cJSON_AddNumberToObject(pm, "mv", r->pmic_mv);
+            }
+            if (r->pmic_soc != 0xFF) {
+                cJSON_AddNumberToObject(pm, "soc", r->pmic_soc);
+            }
+            if (r->pmic_irq[0] != 0xFF) {
+                char hex[8];
+                snprintf(hex, sizeof(hex), "%02x%02x%02x", r->pmic_irq[0],
+                         r->pmic_irq[1], r->pmic_irq[2]);
+                cJSON_AddStringToObject(pm, "irq", hex);
+            }
+            cJSON_AddItemToObject(o, "pmic", pm);
+            if (r->bus != 0xFF) {
+                cJSON *bs = cJSON_CreateObject();
+                cJSON_AddNumberToObject(bs, "sda", r->bus & 1);
+                cJSON_AddNumberToObject(bs, "scl", (r->bus >> 1) & 1);
+                cJSON_AddBoolToObject(bs, "rec_att", (r->bus >> 2) & 1);
+                cJSON_AddBoolToObject(bs, "rec_ok", (r->bus >> 3) & 1);
+                cJSON_AddItemToObject(o, "bus", bs);
+            } else {
+                cJSON_AddItemToObject(o, "bus", cJSON_CreateNull());
+            }
+            if (r->busy != 0xFF) {
+                cJSON_AddNumberToObject(o, "busy", r->busy);
+            } else {
+                cJSON_AddItemToObject(o, "busy", cJSON_CreateNull());
+            }
+            if (r->rtc[0] != 0xFF) {
+                cJSON_AddBoolToObject(o, "rtc_os", (r->rtc[4] >> 7) & 1);
+            } else {
+                cJSON_AddItemToObject(o, "rtc_os", cJSON_CreateNull());
+            }
+            if (r->shtc3 == 1) {
+                cJSON_AddStringToObject(o, "shtc3", "ok");
+            } else if (r->shtc3 == 2) {
+                cJSON_AddStringToObject(o, "shtc3", "fail");
+            } else {
+                cJSON_AddItemToObject(o, "shtc3", cJSON_CreateNull());
+            }
+            return o;
+        };
+        const muse_boot_rec_t *pv = muse_boot_diag_prev();
+        {
+            char buf[24];
+            const char *nm =
+                rr_name(muse_boot_diag_prev_reset_reason(), buf, sizeof(buf));
+            if (nm) {
+                cJSON_AddStringToObject(metrics, "prev_reset_reason", nm);
+            } else {
+                cJSON_AddItemToObject(metrics, "prev_reset_reason",
+                                      cJSON_CreateNull());
+            }
         }
-        int ps = muse_boot_diag_prev_stage();
-        if (ps >= 0 && ps < (int)(sizeof(stages) / sizeof(stages[0]))) {
-            cJSON_AddStringToObject(metrics, "prev_boot_stage", stages[ps]);
-        } else {
-            cJSON_AddItemToObject(metrics, "prev_boot_stage",
-                                  cJSON_CreateNull());
+        {
+            const char *sn = stage_name(muse_boot_diag_prev_stage());
+            if (sn) {
+                cJSON_AddStringToObject(metrics, "prev_boot_stage", sn);
+            } else {
+                cJSON_AddItemToObject(metrics, "prev_boot_stage",
+                                      cJSON_CreateNull());
+            }
         }
-        /* Stage 3.21: the previous boot's last pull failure and how
-         * long its UI task kept cycling (see muse_boot_diag.h). */
-        const char *pf = muse_boot_diag_prev_fail();
-        if (pf) {
-            cJSON_AddStringToObject(metrics, "prev_pull_fail", pf);
-        } else {
-            cJSON_AddItemToObject(metrics, "prev_pull_fail",
-                                  cJSON_CreateNull());
+        {
+            const char *pf = muse_boot_diag_prev_fail();
+            if (pf) {
+                cJSON_AddStringToObject(metrics, "prev_pull_fail", pf);
+            } else {
+                cJSON_AddItemToObject(metrics, "prev_pull_fail",
+                                      cJSON_CreateNull());
+            }
         }
-        int pui = muse_boot_diag_prev_ui_alive_s();
-        if (pui >= 0) {
-            cJSON_AddNumberToObject(metrics, "prev_ui_alive_s", pui);
-        } else {
-            cJSON_AddItemToObject(metrics, "prev_ui_alive_s",
-                                  cJSON_CreateNull());
+        num_or_null(metrics, "prev_ui_alive_s", pv->ui_s);
+        num_or_null(metrics, "prev_pull_alive_s", pv->pull_s);
+        cJSON_AddItemToObject(metrics, "boot_env",
+                              rec_json(muse_boot_diag_env()));
+        cJSON *hist = cJSON_CreateArray();
+        for (int i = 0; i < 4; i++) {
+            const muse_boot_rec_t *h = muse_boot_diag_history(i);
+            if (!h) break;
+            cJSON_AddItemToArray(hist, rec_json(h));
         }
+        cJSON_AddItemToObject(metrics, "boot_history", hist);
     }
     /* Stage 3.15 (fridge power attribution): surface the battery module's
      * own accounting so drain can be attributed without a bench meter:

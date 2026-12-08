@@ -432,6 +432,7 @@ static bool fridge_rd_round(const char *url, char *content,
 // falls back; nothing here is fatal).
 static char *fridge_fetch_vm_text(const char *path, size_t *out_len,
                                   fridge_manifest_diag_t *diag) {
+    muse_boot_diag_fetch_begin();
     memset(diag, 0, sizeof(*diag));
     diag->round = 1;
     char *url = fridge_raw_url(path);
@@ -538,6 +539,7 @@ static bool fridge_pull_refresh_manifest(void) {
     ESP_LOGI(TAG, "view manifest: %u view(s); current %u: %s", s_views.count,
              s_view_index + 1, s_views.paths[s_view_index]);
     muse_boot_diag_stage(MUSE_BOOT_STAGE_MANIFEST);
+    muse_boot_diag_pull_result("ok");
     return true;
 }
 
@@ -565,6 +567,7 @@ static void fridge_pull_done(const image_fetch_result_t *r, void *user) {
                  r->format, r->width, r->height, r->scale,
                  (unsigned)r->bytes, r->ms);
         muse_boot_diag_stage(MUSE_BOOT_STAGE_FRAME_FETCHED);
+        muse_boot_diag_pull_result("ok");
     } else {
         ESP_LOGW(TAG, "frame fetch failed: %s: %s",
                  r->code ? r->code : "error",
@@ -630,6 +633,12 @@ static void fridge_pull_task(void *arg) {
     for (;;) {
         int64_t now = esp_timer_get_time();
         bool connected = config_setup_complete() && noise_ctrl_is_connected();
+        /* Stage 3.22: pull-task heartbeat and the session-up stage
+         * for the boot forensics (see muse_boot_diag.h). */
+        muse_boot_diag_pull_beat();
+        if (connected) {
+            muse_boot_diag_stage(MUSE_BOOT_STAGE_SESSION_UP);
+        }
         // Retry delays for this pass: the quiet boot delay until the
         // first frame is drawn, the steady-state values afterwards.
         // The manifest delay is the pre-3.3 fast one; it is only
@@ -844,6 +853,7 @@ static void fridge_pull_task(void *arg) {
                 }
             }
             const char *code = NULL, *message = NULL;
+            muse_boot_diag_fetch_begin();
             bool started = image_fetch_start_vm(
                 s_views.paths[s_view_index], IMAGE_FETCH_DEFAULT_ROW,
                 fridge_pull_done, NULL, &code, &message);
@@ -903,6 +913,7 @@ static void fridge_pull_task(void *arg) {
                 snprintf(s_pending_version, sizeof(s_pending_version),
                          "%s", s_content_version);
                 const char *code = NULL, *message = NULL;
+                muse_boot_diag_fetch_begin();
                 bool started = image_fetch_start_vm(
                     s_views.paths[slot], IMAGE_FETCH_DEFAULT_ROW,
                     fridge_pull_done, NULL, &code, &message);
@@ -934,6 +945,7 @@ static void fridge_pull_task(void *arg) {
 }
 
 void fridge_pull_start(void) {
+    muse_boot_diag_pull_started();
     // A fridge appliance has nobody browsing its Settings screens:
     // pin the auto-sleep the user picked (FRIDGE_SLEEP_S) so the
     // NVS-backed setting cannot drift from the value the power

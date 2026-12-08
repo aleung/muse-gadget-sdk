@@ -46,6 +46,7 @@
 
 #include "config_store.h"
 #include "fridge_strip_logic.h"
+#include "muse_boot_diag.h"
 #include "muse_ui.h"
 #include "noise_control.h"
 // The shared I2C bus helpers the board file itself uses (the bus is
@@ -226,7 +227,12 @@ static void fridge_strip_task(void *arg) {
         if (now_us >= next_sensor_us) {
             next_sensor_us = now_us + STRIP_SENSOR_US;
             float t, rh;
-            if (shtc3_read(&t, &rh)) {
+            bool s_ok = shtc3_read(&t, &rh);
+            /* Stage 3.22: the boot forensics keep the first read's
+             * outcome (only the first call records; see
+             * muse_boot_diag.h). */
+            muse_boot_diag_note_shtc3(s_ok);
+            if (s_ok) {
                 temp_c = t;
                 rh_pct = rh;
                 sensors_valid = true;
