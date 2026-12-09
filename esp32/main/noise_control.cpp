@@ -1811,6 +1811,10 @@ extern "C" cJSON *noise_ctrl_device_health_json(bool for_bug_report) {
             "started", "ui_up", "wifi_up", "session_up", "fetch_started",
             "manifest", "frame_fetched", "presenting", "presented",
         };
+        static const char *const waits[] = {
+            "none", "fetch_returned", "present_lock", "present_held",
+            "strip_applied",
+        };
         auto rr_name = [&](int rr, char *buf, size_t n) -> const char * {
             if (rr < 0) return NULL;
             if (rr < (int)(sizeof(names) / sizeof(names[0]))) {
@@ -1823,6 +1827,12 @@ extern "C" cJSON *noise_ctrl_device_health_json(bool for_bug_report) {
             return st >= 0 &&
                            st < (int)(sizeof(stages) / sizeof(stages[0]))
                        ? stages[st]
+                       : NULL;
+        };
+        auto wait_name = [&](int w) -> const char * {
+            return w >= 0 &&
+                           w < (int)(sizeof(waits) / sizeof(waits[0]))
+                       ? waits[w]
                        : NULL;
         };
         auto num_or_null = [](cJSON *o, const char *k, uint32_t v) {
@@ -1846,6 +1856,12 @@ extern "C" cJSON *noise_ctrl_device_health_json(bool for_bug_report) {
                 cJSON_AddStringToObject(o, "stage", sn);
             } else {
                 cJSON_AddItemToObject(o, "stage", cJSON_CreateNull());
+            }
+            const char *wn = wait_name(r->wait);
+            if (wn) {
+                cJSON_AddStringToObject(o, "wait", wn);
+            } else {
+                cJSON_AddItemToObject(o, "wait", cJSON_CreateNull());
             }
             if (r->fail[0]) {
                 cJSON_AddStringToObject(o, "fail", r->fail);
@@ -1940,6 +1956,15 @@ extern "C" cJSON *noise_ctrl_device_health_json(bool for_bug_report) {
                 cJSON_AddStringToObject(metrics, "prev_pull_fail", pf);
             } else {
                 cJSON_AddItemToObject(metrics, "prev_pull_fail",
+                                      cJSON_CreateNull());
+            }
+        }
+        {
+            const char *wn = wait_name(muse_boot_diag_prev_wait());
+            if (wn) {
+                cJSON_AddStringToObject(metrics, "prev_wait_code", wn);
+            } else {
+                cJSON_AddItemToObject(metrics, "prev_wait_code",
                                       cJSON_CreateNull());
             }
         }

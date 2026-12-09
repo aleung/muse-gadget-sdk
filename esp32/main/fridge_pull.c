@@ -197,6 +197,10 @@ static bool s_slot_valid[FRIDGE_VIEWS_MAX];
 extern void muse_eink_fridge_hold(bool on);
 extern bool muse_eink_fridge_cache_store(unsigned slot);
 extern bool muse_eink_fridge_cache_show(unsigned slot);
+// Stage 3.23: arm (or disarm) the RF quiet window for the next
+// presented fetch's present (see muse_eink_ui.cpp). Armed exactly
+// for fetches that will be presented; a failed fetch disarms.
+extern void muse_eink_fridge_quiet_arm(bool on);
 
 // Rocker steps waiting to be applied (+1 per next tilt, -1 per previous).
 static atomic_int s_step_pending;
@@ -550,8 +554,26 @@ static bool fridge_pull_refresh_manifest(void) {
 static atomic_uint s_result_seq;
 static atomic_bool s_result_ok;
 
+// Stage 3.23: "a pull sequence is underway", mirrored by the pull task
+// every pass and read by the nap logic in muse_input.c through a weak
+// reference: while it holds, a nap wake window does not close and nap
+// does not start, so the Wi-Fi nap never cuts a fetch (or the manifest
+// / prefetch chain around it) mid-flight — the failure behind the
+// 2026-12-08 evening's 77-minute-stale frame, where two ~80 s wake
+// windows each restarted the pull and finished nothing. The input
+// side caps the hold (NAP_PULL_HOLD_MAX_MS), so a stuck pull cannot
+// pin the radio on.
+static atomic_bool s_pull_busy;
+
+bool muse_fridge_pull_busy(void) {
+    return atomic_load(&s_pull_busy);
+}
+
 static void fridge_pull_done(const image_fetch_result_t *r, void *user) {
     (void)user;
+    /* Stage 3.23: wait-point trail — a fetch returned, whatever its
+     * outcome (see muse_boot_diag.h). */
+    muse_boot_diag_wait(MUSE_BOOT_WAIT_FETCH_RETURNED);
     if (r->ok) {
         // Publish what is now on the panel before the sequence bump
         // below makes the outcome visible to the pull task. A held
@@ -573,6 +595,9 @@ static void fridge_pull_done(const image_fetch_result_t *r, void *user) {
                  r->code ? r->code : "error",
                  r->message ? r->message : "unknown");
         muse_boot_diag_fail(r->code ? r->code : "frame_fetch");
+        /* No present follows a failed fetch: the quiet window must
+         * not leak into whatever presents next. */
+        muse_eink_fridge_quiet_arm(false);
     }
     atomic_store(&s_result_ok, r->ok);
     atomic_fetch_add(&s_result_seq, 1);
@@ -854,6 +879,9 @@ static void fridge_pull_task(void *arg) {
             }
             const char *code = NULL, *message = NULL;
             muse_boot_diag_fetch_begin();
+            /* This fetch is presented on completion: arm the RF
+             * quiet window for its present (stage 3.23). */
+            muse_eink_fridge_quiet_arm(true);
             bool started = image_fetch_start_vm(
                 s_views.paths[s_view_index], IMAGE_FETCH_DEFAULT_ROW,
                 fridge_pull_done, NULL, &code, &message);
@@ -885,6 +913,7 @@ static void fridge_pull_task(void *arg) {
                 if (view_dirty || refresh_want || busy) retry_pending = true;
                 view_dirty = false;
                 refresh_want = false;
+                muse_eink_fridge_quiet_arm(false);  // nothing started
                 ESP_LOGW(TAG, "frame pull not started: %s: %s",
                          code ? code : "error",
                          message ? message : "unknown");
@@ -914,6 +943,9 @@ static void fridge_pull_task(void *arg) {
                          "%s", s_content_version);
                 const char *code = NULL, *message = NULL;
                 muse_boot_diag_fetch_begin();
+                /* Only the presented fetch of the chain arms the
+                 * quiet window; held fetches never present. */
+                muse_eink_fridge_quiet_arm(present_it);
                 bool started = image_fetch_start_vm(
                     s_views.paths[slot], IMAGE_FETCH_DEFAULT_ROW,
                     fridge_pull_done, NULL, &code, &message);
@@ -926,6 +958,7 @@ static void fridge_pull_task(void *arg) {
                              present_it ? " (presented)" : "");
                 } else {
                     bool busy = code && strcmp(code, "busy") == 0;
+                    muse_eink_fridge_quiet_arm(false);
                     muse_eink_fridge_hold(false);
                     prefetch_armed = false;
                     retry_pending = true;
@@ -938,6 +971,14 @@ static void fridge_pull_task(void *arg) {
             }
         }
         was_connected = connected;
+        // Stage 3.23: publish the nap-hold mirror for this pass. A
+        // pending retry counts as underway: closing the window in
+        // front of it would just defer the same fetch to the next
+        // window; the input side's cap bounds the cost.
+        atomic_store(&s_pull_busy, fetch_busy || prefetch_armed
+                     || manifest_pending || manifest_retry_us != 0
+                     || view_dirty || refresh_want || boot_pending
+                     || retry_pending);
         // The poll is the schedule's heartbeat; a rocker step notifies
         // the task so a tilt does not wait it out.
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(FRIDGE_PULL_POLL_MS));

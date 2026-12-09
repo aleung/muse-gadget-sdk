@@ -17,7 +17,13 @@
  * boot's environment (boot_env). Behaviour is unchanged except one
  * item: if SDA is found held low at early(), a driver-level recovery
  * read is attempted and the outcome recorded. On non-fridge builds
- * every entry point is a no-op. */
+ * every entry point is a no-op.
+ *
+ * Stage 3.23 adds the wait-point trail (MUSE_BOOT_WAIT_*, reported
+ * as prev_wait_code) and folds the board init's pre-driver bit-banged
+ * bus recovery (board_waveshare_s3_epaper_397.c, run before the I2C
+ * driver exists) into the same bus byte the driver-level attempt
+ * used: bit2 = a recovery was attempted, bit3 = SDA is high again. */
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -37,6 +43,20 @@ extern "C" {
 #define MUSE_BOOT_STAGE_PRESENTING    7  /* present_image() entered */
 #define MUSE_BOOT_STAGE_PRESENTED     8  /* first frame on the panel */
 
+/* Wait points between wifi_up and the first frame (stage 3.23):
+ * finer-grained than the stage trail, aimed at the one unbounded
+ * wait that froze the UI in the hang (prev_ui_alive_s = 0 while
+ * every I2C transaction carries a 100 ms timeout — the block must
+ * be an upper-layer wait: a mutex, a queue, an event group). Also
+ * monotonic, also NVS-backed at the moment it happens (never RTC
+ * RAM: the event chain is power cut -> POWERON boot -> long-press
+ * power cut, and RTC RAM survives none of it). */
+#define MUSE_BOOT_WAIT_NONE            0  /* no wait point reached */
+#define MUSE_BOOT_WAIT_FETCH_RETURNED  1  /* a frame fetch completed (fridge_pull_done) */
+#define MUSE_BOOT_WAIT_PRESENT_LOCK    2  /* present_image waiting on s_image_mutex */
+#define MUSE_BOOT_WAIT_PRESENT_HELD    3  /* s_image_mutex held, presenting */
+#define MUSE_BOOT_WAIT_STRIP_APPLIED   4  /* first sidebar band applied */
+
 /* One boot's forensic summary. The history ring stores the last
  * four; the same shape carries the previous boot's snapshot and the
  * current boot's start environment. 0xFF / 0xFFFFFFFF mark "no
@@ -44,6 +64,7 @@ extern "C" {
 typedef struct {
     int16_t rr;            /* that boot's esp_reset_reason(), -1 none */
     uint8_t stage;         /* last MUSE_BOOT_STAGE_* reached */
+    uint8_t wait;          /* last MUSE_BOOT_WAIT_* reached (3.23) */
     uint8_t pmic_s1;       /* AXP STATUS1 (bit5 = VBUS good) */
     uint8_t pmic_s2;       /* AXP STATUS2 (bits7:5 = charge state) */
     uint8_t pmic_irq[3];   /* AXP IRQ status regs 0x48-0x4A, raw */
@@ -67,6 +88,10 @@ typedef struct {
 
 void muse_boot_diag_early(void);
 void muse_boot_diag_stage(uint8_t stage);
+/* Advance the wait-point trail (MUSE_BOOT_WAIT_*); monotonic,
+ * written to NVS immediately — the hang this hunts leaves no later
+ * chance to flush. */
+void muse_boot_diag_wait(uint8_t code);
 /* Record the current boot's latest pull failure (short code string,
  * e.g. "manifest_transport", "out_of_memory"); also becomes the
  * last pull outcome. The next boot reports it as prev_pull_fail. */
@@ -92,6 +117,8 @@ void muse_boot_diag_note_shtc3(bool ok);
 int muse_boot_diag_prev_reset_reason(void);
 /* Last stage the previous boot reached (MUSE_BOOT_STAGE_*), or -1. */
 int muse_boot_diag_prev_stage(void);
+/* Last wait point the previous boot reached (MUSE_BOOT_WAIT_*). */
+int muse_boot_diag_prev_wait(void);
 /* The previous boot's last pull failure code, or NULL when none. */
 const char *muse_boot_diag_prev_fail(void);
 /* The previous boot's full snapshot (valid after early()). */

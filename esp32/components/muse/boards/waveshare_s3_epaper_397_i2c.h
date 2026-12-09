@@ -22,6 +22,16 @@ bool ws397_i2c_transmit_receive(uint8_t addr, const uint8_t *w, size_t wlen,
                                 uint8_t *r, size_t rlen);
 bool ws397_i2c_receive(uint8_t addr, uint8_t *r, size_t rlen);
 
+/* Stage 3.23: outcome of the bit-banged bus recovery board init runs
+ * before the I2C driver exists (board_waveshare_s3_epaper_397.c):
+ * 0xFF = not run; bit0 = SDA was held low; bit1 = a 9-clock recovery
+ * was attempted; bit2 = SDA read high again afterwards.
+ * muse_boot_diag_early() reads it later in the same boot and folds
+ * it into the recorded bus byte — RAM is the right channel here:
+ * producer and consumer are minutes apart inside one boot, and the
+ * durable record is the NVS bus byte early() writes from it. */
+extern uint8_t ws397_bus_pre_recovery;
+
 #ifdef __cplusplus
 }
 #endif

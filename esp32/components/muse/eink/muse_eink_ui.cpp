@@ -40,6 +40,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_wifi.h"
 #include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/idf_additions.h"
@@ -712,6 +713,61 @@ static void dither_image(void)
     s_image_bits = bits;
 }
 
+#if CONFIG_HOMEHUB_FRIDGE_FRAME_PULL
+/* ─── RF quiet window before a pulled present (fridge stage 3.23) ──
+ *
+ * The grey band baked into the 2026-12-08 07:54 frame — a hard
+ * horizontal edge mid-glyph-row, at one height across the frame and
+ * the sidebar band — is one refresh whose first half ran
+ * under-driven and whose drive recovered mid-scan. A pulled frame
+ * is presented immediately after its fetch completes, with the
+ * radio still carrying the transfer's tail (TCP ACKs, retransmits,
+ * beacon wakes) while the panel's charge pump spins up: the two
+ * biggest transient loads on the board, stacked. The pull task
+ * arms this window when it starts a fetch that will be presented
+ * (muse_eink_fridge_quiet_arm); when that fetch completes,
+ * muse_ui_image_done() runs the window before waking the UI to
+ * present: Wi-Fi is put into WIFI_PS_MAX_MODEM (if it is not
+ * already in a deeper state), 120 ms pass with the radio quiet,
+ * and only then is the present released. present_image() restores
+ * the power-save mode the window found once the refresh is on the
+ * panel, so the radio stays quiet for the whole refresh, not just
+ * the wait before it. Rocker cache-shows never arm the window:
+ * they fetch nothing, and a tilt must stay instant. */
+#define FRIDGE_QUIET_MS 120
+static bool s_quiet_armed;
+static bool s_quiet_restore_valid;
+static wifi_ps_type_t s_quiet_restore;
+
+extern "C" void muse_eink_fridge_quiet_arm(bool on) { s_quiet_armed = on; }
+
+/* Download task, at a presented fetch's completion: the fetch
+ * stream is finished — on this board's Noise long connection that
+ * completion is what "the transfer has closed" means; no FIN/ACK
+ * tail of this fetch is still owed by the time the UI presents. */
+static void fridge_quiet_window_run(void)
+{
+    if (!s_quiet_armed) return;
+    s_quiet_armed = false;
+    wifi_ps_type_t before;
+    if (esp_wifi_get_ps(&before) == ESP_OK
+        && before != WIFI_PS_MAX_MODEM
+        && esp_wifi_set_ps(WIFI_PS_MAX_MODEM) == ESP_OK) {
+        s_quiet_restore = before;
+        s_quiet_restore_valid = true;
+    }
+    vTaskDelay(pdMS_TO_TICKS(FRIDGE_QUIET_MS));
+}
+
+/* UI task, after the present the window was armed for. */
+static void fridge_quiet_restore_ps(void)
+{
+    if (!s_quiet_restore_valid) return;
+    s_quiet_restore_valid = false;
+    esp_wifi_set_ps(s_quiet_restore);
+}
+#endif  // CONFIG_HOMEHUB_FRIDGE_FRAME_PULL
+
 /* An image in four grays: each plane drawn through the target (which turns
  * it to the panel's orientation) and shown with one absolute grayscale
  * refresh. A panel without one gets the darker half as black. */
@@ -719,11 +775,15 @@ static bool present_image(void)
 {
     /* The command/fetch tasks can hide or replace either plane. Keep their
      * lifetime locked through presentation, not just while loading a pointer. */
+    /* Stage 3.23: wait-point trail — a boot that stops moving here
+     * was blocked on this mutex (see muse_boot_diag.h). */
+    muse_boot_diag_wait(MUSE_BOOT_WAIT_PRESENT_LOCK);
     xSemaphoreTake(s_image_mutex, portMAX_DELAY);
     if (!s_image_shown || !s_image_bits) {
         xSemaphoreGive(s_image_mutex);
         return false;
     }
+    muse_boot_diag_wait(MUSE_BOOT_WAIT_PRESENT_HELD);
     if (s_board_rendering && s_board_rendering->invalidate) s_board_rendering->invalidate();
     uint8_t *fb = s_display.getFrameBuffer();
     size_t fb_len = (size_t)s_display.getDisplayWidthBytes() * s_display.getDisplayHeight();
@@ -781,6 +841,11 @@ static bool present_image(void)
     s_need_clean = true;   /* back to black and white with a full refresh */
     s_fast_count = 0;
     xSemaphoreGive(s_image_mutex);
+#if CONFIG_HOMEHUB_FRIDGE_FRAME_PULL
+    /* The refresh the quiet window was armed for is on the panel:
+     * hand the radio its previous power-save mode back. */
+    fridge_quiet_restore_ps();
+#endif
     return true;
 }
 
@@ -885,6 +950,13 @@ static void strip_apply(void)
      * across window updates with nothing to repair here. */
     memcpy(s_strip_applied, band, sizeof(band));
     s_strip_overwritten = false;
+    /* Stage 3.23: wait-point trail — the first band actually reached
+     * the panel (every path above that returns early did not). */
+    static bool s_strip_wait_marked;
+    if (!s_strip_wait_marked) {
+        s_strip_wait_marked = true;
+        muse_boot_diag_wait(MUSE_BOOT_WAIT_STRIP_APPLIED);
+    }
 }
 
 #endif  // CONFIG_HOMEHUB_FRIDGE_FRAME_PULL
@@ -1434,6 +1506,13 @@ extern "C" void muse_ui_image_done(void)
         s_image_new = s_image_bits != nullptr;
     }
     xSemaphoreGive(s_image_mutex);
+#if CONFIG_HOMEHUB_FRIDGE_FRAME_PULL
+    /* Stage 3.23: a pull-driven present waits out the RF quiet
+     * window first (see fridge_quiet_window_run). Held prefetch
+     * fetches returned above and never get here; rocker cache-shows
+     * do not pass through image completion at all. */
+    if (s_image_new) fridge_quiet_window_run();
+#endif
     /* Wake for the presentation: while the UI is dark (auto-sleep), the
      * UI task loops before ever consuming s_image_new, so a frame that
      * completes then would sit unpresented even though the fetch already

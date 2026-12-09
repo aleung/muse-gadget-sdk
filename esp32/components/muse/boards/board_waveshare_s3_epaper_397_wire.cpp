@@ -30,6 +30,13 @@
 #include "freertos/semphr.h"
 #include "waveshare_s3_epaper_397_i2c.h"
 
+/* Stage 3.23: the boot forensics' failure channel, reached through
+ * a weak reference so this board layer does not depend on the diag
+ * module (it binds when the fridge build includes it; the call site
+ * checks for NULL). Declared at file scope: an extern "C" name
+ * cannot live inside the anonymous namespace below. */
+extern "C" __attribute__((weak)) void muse_boot_diag_fail(const char *code);
+
 namespace {
 const char *TAG = "ws397.wire";
 constexpr int kDefaultSda = 41;
@@ -112,7 +119,26 @@ bool ll_receive(uint8_t addr, uint8_t *r, size_t rlen)
     return dev && i2c_master_receive(dev, r, rlen, s_timeout_ms) == ESP_OK;
 }
 
-void lock() { if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY); }
+/* Stage 3.23: finite lock timeout. This mutex used to be taken with
+ * portMAX_DELAY: a holder that never completes its transaction —
+ * the Arduino pattern holds it across endTransmission(false) until
+ * requestFrom — wedges every later bus user forever, which is one
+ * of the unbounded waits the power-loss hang can be hiding behind
+ * (every transaction itself times out at 100 ms, so a live holder
+ * lets go in that order; 500 ms is generous headroom). On timeout:
+ * reset the bus (a slave stuck mid-byte is the hardware half of the
+ * same wedge), record the failure for the next boot's health, then
+ * wait for the lock as before — the timeout is a tripwire and a
+ * recovery attempt, not a new failure mode for callers. */
+void lock()
+{
+    if (!s_lock) return;
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(500)) == pdTRUE) return;
+    ESP_LOGE(TAG, "I2C lock held over 500 ms; resetting the bus");
+    if (s_bus) i2c_master_bus_reset(s_bus);
+    if (muse_boot_diag_fail) muse_boot_diag_fail("i2c_lock_timeout");
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+}
 void unlock() { if (s_lock) xSemaphoreGive(s_lock); }
 
 /* The pending Arduino transaction. */

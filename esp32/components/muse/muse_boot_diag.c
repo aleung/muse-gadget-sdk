@@ -41,6 +41,7 @@ static muse_boot_rec_t s_ring[4];
 static int s_ring_n;
 static bool s_have_prev;
 static uint8_t s_stage;
+static uint8_t s_wait;
 static int64_t s_last_ui_beat_us;
 static int64_t s_last_pull_beat_us;
 static uint32_t s_min_free;
@@ -79,6 +80,18 @@ static void record_env(void)
     int sda = gpio_get_level(I2C_SDA_GPIO);
     int scl = gpio_get_level(I2C_SCL_GPIO);
     uint8_t bus = (uint8_t)((sda ? 0x01 : 0) | (scl ? 0x02 : 0));
+
+    /* Stage 3.23: board init already ran a bit-banged 9-clock
+     * recovery before the I2C driver existed and left its outcome in
+     * ws397_bus_pre_recovery (same boot, so RAM carries it safely
+     * across this span — nothing here has to survive a power cut).
+     * Fold it into the same bits the driver-level attempt below
+     * uses: bit2 attempted, bit3 SDA high again. */
+    uint8_t pre = ws397_bus_pre_recovery;
+    if (pre != 0xFF) {
+        if (pre & 0x02) bus |= 0x04;
+        if (pre & 0x04) bus |= 0x08;
+    }
 
     uint8_t s1 = 0;
     bool pmic_ok = axp_read(AXP_REG_STATUS1, &s1);
@@ -156,6 +169,7 @@ void muse_boot_diag_early(void)
         s_prev.stage = u8v;
         existed = true;
     }
+    if (nvs_get_u8(s_nvs, "wait", &u8v) == ESP_OK) s_prev.wait = u8v;
     n = sizeof(s_prev.fail);
     if (nvs_get_str(s_nvs, "fail", s_prev.fail, &n) != ESP_OK) {
         s_prev.fail[0] = '\0';
@@ -223,8 +237,10 @@ void muse_boot_diag_early(void)
 
     /* Reset the current boot's records, then record its environment. */
     s_stage = MUSE_BOOT_STAGE_STARTED;
+    s_wait = MUSE_BOOT_WAIT_NONE;
     s_min_free = UINT32_MAX;
     nvs_set_u8(s_nvs, "stage", s_stage);
+    nvs_set_u8(s_nvs, "wait", s_wait);
     nvs_set_i32(s_nvs, "boot_rr", (int32_t)esp_reset_reason());
     nvs_set_str(s_nvs, "fail", "");
     nvs_set_str(s_nvs, "p_last", "");
@@ -238,9 +254,10 @@ void muse_boot_diag_early(void)
     nvs_set_u8(s_nvs, "shtc3", 0);
     record_env();
     nvs_commit(s_nvs);
-    ESP_LOGI(TAG, "prev boot: rr=%d stage=%d fail=%s ui=%u pull=%u "
+    ESP_LOGI(TAG, "prev boot: rr=%d stage=%d wait=%d fail=%s ui=%u pull=%u "
              "bus=%02x pmic_irq=%02x%02x%02x",
              s_prev.rr, s_prev.stage == 0xFF ? -1 : s_prev.stage,
+             s_prev.wait,
              s_prev.fail[0] ? s_prev.fail : "-",
              (unsigned)(s_prev.ui_s == NONE32 ? 0 : s_prev.ui_s),
              (unsigned)(s_prev.pull_s == NONE32 ? 0 : s_prev.pull_s),
@@ -257,6 +274,18 @@ void muse_boot_diag_stage(uint8_t stage)
     }
     s_stage = stage;
     nvs_set_u8(s_nvs, "stage", stage);
+    nvs_commit(s_nvs);
+#endif
+}
+
+void muse_boot_diag_wait(uint8_t code)
+{
+#if CONFIG_HOMEHUB_FRIDGE_FRAME_PULL
+    if (!s_nvs || code <= s_wait) {
+        return;   /* monotonic, like the stage trail */
+    }
+    s_wait = code;
+    nvs_set_u8(s_nvs, "wait", code);
     nvs_commit(s_nvs);
 #endif
 }
@@ -372,6 +401,11 @@ int muse_boot_diag_prev_reset_reason(void)
 int muse_boot_diag_prev_stage(void)
 {
     return s_have_prev && s_prev.stage != 0xFF ? s_prev.stage : -1;
+}
+
+int muse_boot_diag_prev_wait(void)
+{
+    return s_have_prev ? s_prev.wait : -1;
 }
 
 const char *muse_boot_diag_prev_fail(void)

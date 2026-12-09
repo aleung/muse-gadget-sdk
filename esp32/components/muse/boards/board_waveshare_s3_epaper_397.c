@@ -27,6 +27,7 @@
 #include "driver/gpio.h"
 #include "esp_check.h"
 #include "esp_log.h"
+#include "esp_rom_sys.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "muse_board.h"
@@ -48,6 +49,63 @@ static muse_gpio_button_t s_up, s_ok, s_down, s_boot;
 #define AXP_REG_VBAT_H      0x34   /* 13-bit VBAT in mV over 0x34/0x35 */
 #define AXP_REG_GAUGE_CTRL  0xA2   /* [0] fuel gauge enable */
 #define AXP_REG_BAT_PCT     0xA4   /* SoC, whole percent */
+
+uint8_t ws397_bus_pre_recovery = 0xFF;
+
+/* Stage 3.23: free a bus a slave was left holding by a power event,
+ * before the I2C driver exists. The power-loss hang's leading
+ * suspect is state inherited across a partial power cut: the SoC
+ * rail dropped while a bus slave (the RTC has its own backup
+ * domain) kept mid-transaction state and SDA low. 3.22 could only
+ * sample the levels at muse_boot_diag_early() — by then this file's
+ * axp_ensure() had already created the driver, and bit-banging
+ * against a live driver is worse than useless — so the recovery
+ * moves here, to the one place earlier than the driver: the top of
+ * init(). If SDA reads low, clock SCL nine times with SDA released
+ * (a slave mid-byte clocks its remaining bits out and lets go),
+ * then issue a STOP. The outcome byte (see the i2c header) is read
+ * by muse_boot_diag_early() later in the same boot. The I2C driver
+ * reconfigures both pins when it creates the bus, so the GPIO
+ * configuration left behind here costs nothing. */
+static void i2c_bus_pre_recovery(void)
+{
+    uint8_t bits = 0;
+    const gpio_config_t io = {
+        .pin_bit_mask = (1ULL << GPIO_NUM_41) | (1ULL << GPIO_NUM_42),
+        .mode = GPIO_MODE_INPUT_OUTPUT_OD,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    if (gpio_config(&io) != ESP_OK) {
+        ws397_bus_pre_recovery = bits;
+        return;
+    }
+    gpio_set_level(GPIO_NUM_42, 1);   /* SCL released */
+    gpio_set_level(GPIO_NUM_41, 1);   /* SDA released */
+    esp_rom_delay_us(50);
+    if (gpio_get_level(GPIO_NUM_41) == 0) {
+        bits |= 0x01;                 /* SDA held low */
+        bits |= 0x02;                 /* recovery attempted */
+        for (int i = 0; i < 9; i++) {
+            gpio_set_level(GPIO_NUM_42, 0);
+            esp_rom_delay_us(10);
+            gpio_set_level(GPIO_NUM_42, 1);
+            esp_rom_delay_us(10);
+        }
+        /* STOP: SDA low, then high, while SCL stays high. */
+        gpio_set_level(GPIO_NUM_41, 0);
+        esp_rom_delay_us(10);
+        gpio_set_level(GPIO_NUM_41, 1);
+        esp_rom_delay_us(10);
+        if (gpio_get_level(GPIO_NUM_41)) {
+            bits |= 0x04;             /* SDA high again */
+        }
+        ESP_LOGW(TAG, "I2C bus stuck at boot (SDA low); 9-clock "
+                 "recovery %s", bits & 0x04 ? "freed SDA" : "FAILED");
+    }
+    ws397_bus_pre_recovery = bits;
+}
 
 static bool axp_read(uint8_t reg, uint8_t *value)
 {
@@ -80,6 +138,7 @@ static bool axp_ensure(void)
 
 static esp_err_t init(void)
 {
+    i2c_bus_pre_recovery();   /* before axp_ensure() creates the driver */
     (void)axp_ensure();
     ESP_RETURN_ON_ERROR(muse_gpio_button_init(&s_up, GPIO_NUM_4), TAG, "UP button");
     ESP_RETURN_ON_ERROR(muse_gpio_button_init(&s_ok, GPIO_NUM_5), TAG, "OK button");

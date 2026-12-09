@@ -84,6 +84,7 @@ static const char *TAG = "muse_input";
 #define WIFI_NAP_MS (10 * 60 * 1000)  /* low power this long: Wi-Fi off until it ends (fridge 3.19: 2 -> 10 min, so an evening of intermittent inventory reports — user-measured gaps up to ~6 min — stays joined and every content push lands on screen at once) */
 #define NAP_WAKE_EVERY_MS (30 * 60 * 1000)  /* napping: rejoin this often to resync */
 #define NAP_WAKE_HOLD_MS (90 * 1000)        /* ... and stay joined this long */
+#define NAP_PULL_HOLD_MAX_MS (4 * 60 * 1000)  /* cap on holding nap / a wake window open for an in-progress app pull (fridge 3.23) */
 #define DOUBLE_TICKS 35        /* 350 ms: a second aux press within this toggles phone setup */
 
 #define GOODBYE_MS 1500        /* let the goodbye animation play */
@@ -591,12 +592,19 @@ static bool update_power(void)
  * enough to resync — and then naps again. The window costs seconds of
  * radio per half hour.
  */
+/* Stage 3.23: an app may report a network pull in progress (the
+ * fridge frame pull is the provider) through this weak hook; while it
+ * does, nap must not cut the Wi-Fi mid-pull. Absent in apps without a
+ * pull, where the hook stays NULL and nothing changes. */
+extern bool muse_fridge_pull_busy(void) __attribute__((weak));
+
 static bool update_wifi_nap(TickType_t now, bool paused)
 {
     static TickType_t low_since;
     static bool napping;
     static TickType_t cycle_since;  /* start of the current nap / window phase */
     static bool in_window;
+    static TickType_t pull_seen_since;  /* first tick the pull read busy */
     if (!s_cpu_low) {
         low_since = now;
     }
@@ -604,7 +612,19 @@ static bool update_wifi_nap(TickType_t now, bool paused)
         s_nap_now = false;
         muse_state_set_as_if_battery(false);
     }
-    bool nap = paused && !muse_voice_notes_waiting()
+    /* The pull hold: nap stays off and a wake window stays open while
+     * a pull is underway, capped at NAP_PULL_HOLD_MAX_MS from when
+     * the pull was first seen busy — a stuck pull reverts to the
+     * normal nap rhythm instead of pinning the radio on. */
+    bool pull_hold = false;
+    if (muse_fridge_pull_busy && muse_fridge_pull_busy()) {
+        if (!pull_seen_since) pull_seen_since = now;
+        pull_hold = now - pull_seen_since
+                    < pdMS_TO_TICKS(NAP_PULL_HOLD_MAX_MS);
+    } else {
+        pull_seen_since = 0;
+    }
+    bool nap = paused && !muse_voice_notes_waiting() && !pull_hold
                && (s_nap_now || (s_cpu_low && now - low_since >= pdMS_TO_TICKS(WIFI_NAP_MS)));
     if (!nap) {
         in_window = false;
@@ -612,8 +632,10 @@ static bool update_wifi_nap(TickType_t now, bool paused)
                && now - cycle_since >= pdMS_TO_TICKS(NAP_WAKE_EVERY_MS)) {
         in_window = true;
         cycle_since = now;
+        pull_seen_since = 0;  /* a fresh window gets a fresh hold budget */
         ESP_LOGI(TAG, "Wi-Fi wake window");
-    } else if (in_window && now - cycle_since >= pdMS_TO_TICKS(NAP_WAKE_HOLD_MS)) {
+    } else if (in_window && !pull_hold
+               && now - cycle_since >= pdMS_TO_TICKS(NAP_WAKE_HOLD_MS)) {
         in_window = false;
         cycle_since = now;
     }
