@@ -23,7 +23,17 @@
  * as prev_wait_code) and folds the board init's pre-driver bit-banged
  * bus recovery (board_waveshare_s3_epaper_397.c, run before the I2C
  * driver exists) into the same bus byte the driver-level attempt
- * used: bit2 = a recovery was attempted, bit3 = SDA is high again. */
+ * used: bit2 = a recovery was attempted, bit3 = SDA is high again.
+ *
+ * Stage 3.25 adds the TG28 power forensics: REG20 (PWRON status —
+ * this boot's power-on source), REG21 (PWROFF status — power-off
+ * sources latched since the PMIC's last full POR) and REG22-REG27
+ * (power-off enables / configuration) are read in early() through
+ * the same board I2C channel as the 3.22 bytes and stored with the
+ * boot record (pmic_pwron / pmic_pwroff / pmic_cfg). Read-only: no
+ * PMIC register is ever written. The same build counts every
+ * executed full-frame refresh by issuing path and pause state
+ * (muse_boot_diag_note_full_refresh), persisted in this namespace. */
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -68,6 +78,9 @@ typedef struct {
     uint8_t pmic_s1;       /* AXP STATUS1 (bit5 = VBUS good) */
     uint8_t pmic_s2;       /* AXP STATUS2 (bits7:5 = charge state) */
     uint8_t pmic_irq[3];   /* AXP IRQ status regs 0x48-0x4A, raw */
+    uint8_t pmic_pwron;    /* TG28 REG20 PWRON status (3.25) */
+    uint8_t pmic_pwroff;   /* TG28 REG21 PWROFF status, latched since POR (3.25) */
+    uint8_t pmic_cfg[6];   /* TG28 REG22-REG27 power-off config, raw (3.25) */
     uint16_t pmic_mv;      /* battery mV at early() */
     uint8_t pmic_soc;      /* battery percent at early() */
     uint8_t bus;           /* bit0 SDA level, bit1 SCL level,
@@ -111,6 +124,16 @@ void muse_boot_diag_pull_started(void);
 void muse_boot_diag_fetch_begin(void);
 /* The strip task's first SHTC3 read outcome. */
 void muse_boot_diag_note_shtc3(bool ok);
+/* A full-frame refresh was executed (stage 3.25): strip = the
+ * sidebar path issued it (vs the frame present path); paused = the
+ * UI was paused (napping) at execution. Written to NVS at once —
+ * full refreshes are rare. */
+void muse_boot_diag_note_full_refresh(bool strip, bool paused);
+/* The persisted full-refresh counters, frame/strip × awake/paused. */
+void muse_boot_diag_full_refresh_counts(uint32_t *frame_awake,
+                                        uint32_t *frame_paused,
+                                        uint32_t *strip_awake,
+                                        uint32_t *strip_paused);
 
 /* The previous boot's esp_reset_reason(); -1 when no earlier boot
  * left a record. */

@@ -30,6 +30,13 @@ static const char *TAG = "boot_diag";
 #define AXP_REG_VBAT_H 0x34
 #define AXP_REG_IRQ1 0x48
 #define AXP_REG_BAT_PCT 0xA4
+/* Stage 3.25: TG28 power-on / power-off status and configuration.
+ * REG20 is rewritten at every PMIC power-on (System Reset); REG21
+ * latches power-off sources and clears only on a full PMIC POR.
+ * All reads here are read-only — nothing writes these registers. */
+#define AXP_REG_PWRON 0x20
+#define AXP_REG_PWROFF 0x21
+#define AXP_REG_CFG_BASE 0x22   /* REG22-REG27 */
 #define RTC_ADDR 0x51
 #define I2C_SDA_GPIO 41
 #define I2C_SCL_GPIO 42
@@ -47,6 +54,11 @@ static int64_t s_last_pull_beat_us;
 static uint32_t s_min_free;
 static bool s_shtc3_noted;
 static nvs_handle_t s_nvs;
+/* Stage 3.25: full-refresh counters, [0]=frame awake, [1]=frame
+ * paused, [2]=strip awake, [3]=strip paused. Loaded at early(),
+ * persisted on every count. */
+static uint32_t s_ff[4];
+static const char *const s_ff_keys[4] = {"ff_fa", "ff_fp", "ff_sa", "ff_sp"};
 
 static bool axp_read(uint8_t reg, uint8_t *value)
 {
@@ -60,6 +72,8 @@ static void rec_defaults(muse_boot_rec_t *r)
     r->stage = 0xFF;
     r->pmic_s1 = r->pmic_s2 = r->pmic_soc = 0xFF;
     r->pmic_irq[0] = r->pmic_irq[1] = r->pmic_irq[2] = 0xFF;
+    r->pmic_pwron = r->pmic_pwroff = 0xFF;
+    memset(r->pmic_cfg, 0xFF, sizeof(r->pmic_cfg));
     r->pmic_mv = 0xFFFF;
     r->bus = 0xFF;
     r->busy = 0xFF;
@@ -131,6 +145,15 @@ static void record_env(void)
                 s_env.pmic_irq[i] = v;
             }
         }
+        /* Stage 3.25: power-on source, latched power-off sources,
+         * and the power-off configuration block (REG20/21/22-27). */
+        if (axp_read(AXP_REG_PWRON, &v)) s_env.pmic_pwron = v;
+        if (axp_read(AXP_REG_PWROFF, &v)) s_env.pmic_pwroff = v;
+        for (int i = 0; i < 6; i++) {
+            if (axp_read((uint8_t)(AXP_REG_CFG_BASE + i), &v)) {
+                s_env.pmic_cfg[i] = v;
+            }
+        }
     }
     uint8_t reg0 = 0x00;
     uint8_t rtc[7];
@@ -141,6 +164,9 @@ static void record_env(void)
     nvs_set_u8(s_nvs, "e_s1", s_env.pmic_s1);
     nvs_set_u8(s_nvs, "e_s2", s_env.pmic_s2);
     nvs_set_blob(s_nvs, "e_irq", s_env.pmic_irq, sizeof(s_env.pmic_irq));
+    nvs_set_u8(s_nvs, "e_pwrn", s_env.pmic_pwron);
+    nvs_set_u8(s_nvs, "e_poff", s_env.pmic_pwroff);
+    nvs_set_blob(s_nvs, "e_cfg", s_env.pmic_cfg, sizeof(s_env.pmic_cfg));
     nvs_set_u16(s_nvs, "e_mv", s_env.pmic_mv);
     nvs_set_u8(s_nvs, "e_soc", s_env.pmic_soc);
     nvs_set_u8(s_nvs, "e_bus", s_env.bus);
@@ -198,6 +224,18 @@ void muse_boot_diag_early(void)
     if (nvs_get_u8(s_nvs, "e_s2", &u8v) == ESP_OK) s_prev.pmic_s2 = u8v;
     n = sizeof(s_prev.pmic_irq);
     nvs_get_blob(s_nvs, "e_irq", s_prev.pmic_irq, &n);
+    if (nvs_get_u8(s_nvs, "e_pwrn", &u8v) == ESP_OK) {
+        s_prev.pmic_pwron = u8v;
+    }
+    if (nvs_get_u8(s_nvs, "e_poff", &u8v) == ESP_OK) {
+        s_prev.pmic_pwroff = u8v;
+    }
+    n = sizeof(s_prev.pmic_cfg);
+    nvs_get_blob(s_nvs, "e_cfg", s_prev.pmic_cfg, &n);
+    for (int i = 0; i < 4; i++) {
+        uint32_t c = 0;
+        if (nvs_get_u32(s_nvs, s_ff_keys[i], &c) == ESP_OK) s_ff[i] = c;
+    }
     uint16_t u16v;
     if (nvs_get_u16(s_nvs, "e_mv", &u16v) == ESP_OK) s_prev.pmic_mv = u16v;
     if (nvs_get_u8(s_nvs, "e_soc", &u8v) == ESP_OK) s_prev.pmic_soc = u8v;
@@ -391,6 +429,30 @@ void muse_boot_diag_note_shtc3(bool ok)
     nvs_set_u8(s_nvs, "shtc3", ok ? 1 : 2);
     nvs_commit(s_nvs);
 #endif
+}
+
+void muse_boot_diag_note_full_refresh(bool strip, bool paused)
+{
+#if CONFIG_HOMEHUB_FRIDGE_FRAME_PULL
+    if (!s_nvs) {
+        return;
+    }
+    int idx = (strip ? 2 : 0) + (paused ? 1 : 0);
+    s_ff[idx]++;
+    nvs_set_u32(s_nvs, s_ff_keys[idx], s_ff[idx]);
+    nvs_commit(s_nvs);
+#endif
+}
+
+void muse_boot_diag_full_refresh_counts(uint32_t *frame_awake,
+                                        uint32_t *frame_paused,
+                                        uint32_t *strip_awake,
+                                        uint32_t *strip_paused)
+{
+    if (frame_awake) *frame_awake = s_ff[0];
+    if (frame_paused) *frame_paused = s_ff[1];
+    if (strip_awake) *strip_awake = s_ff[2];
+    if (strip_paused) *strip_paused = s_ff[3];
 }
 
 int muse_boot_diag_prev_reset_reason(void)

@@ -117,6 +117,17 @@ static std::atomic<bool> s_need_clean{true};
  * anywhere restarts the clock everywhere. */
 static int64_t s_last_full_us;
 static inline void note_full_refresh(void) { s_last_full_us = esp_timer_get_time(); }
+/* Stage 3.25: every executed full refresh is also counted, by the
+ * path that issued it and the pause state at execution, so the
+ * strip's real apply/full cadence inside nap is measured rather
+ * than inferred (fridge 3.25 brief, item B). The strip tag has no
+ * call site while 3.24's A/B keeps the strip windowed-only; 3.26's
+ * restored trigger passes strip=true and starts counting. */
+static inline void note_full_refresh_counted(bool strip)
+{
+    note_full_refresh();
+    muse_boot_diag_note_full_refresh(strip, s_paused.load());
+}
 #endif
 static std::atomic<uint32_t> s_navigation_epoch{}, s_presented_epoch{};
 
@@ -822,7 +833,7 @@ static bool present_image(void)
      * unconditional FULL_REFRESH here. */
     static unsigned s_image_present_count = FRIDGE_IMAGE_CLEAN_EVERY - 1;
     bool clean = ++s_image_present_count % FRIDGE_IMAGE_CLEAN_EVERY == 0;
-    if (clean) note_full_refresh();
+    if (clean) note_full_refresh_counted(false);
     /* Stage 3.21: entered/exited markers around the panel write, so a
      * boot that dies inside the present is distinguishable from one
      * that never got here (see muse_boot_diag.h). */
@@ -1008,6 +1019,11 @@ static void present(void)
     s_display.displayBuffer(clean ? EInkDisplay::FULL_REFRESH : EInkDisplay::FAST_REFRESH);
     ESP_LOGD(TAG, "%s refresh %d ms", clean ? "full" : "fast", (int)((esp_timer_get_time() - t) / 1000));
     if (clean) s_fast_count = 0;
+#if CONFIG_HOMEHUB_FRIDGE_FRAME_PULL
+    /* Stage 3.25: the face/boot/wake present path is a frame-path
+     * full refresh for the counters (see note_full_refresh_counted). */
+    if (clean) muse_boot_diag_note_full_refresh(false, s_paused.load());
+#endif
 }
 
 static void draw(const InputSnapshot &input)

@@ -13,10 +13,11 @@
  * WS_EPAPER_397, libs/hardware/BoardConfig/include/Axp2101.h):
  *   EPD SPI SCK 11, MOSI 12, CS 10, DC 9, RST 46, BUSY 3 — owned by
  *   FreeInk's profile, not repeated here;
- *   the EPD power rail is the AXP2101's ALDO3 (PMIC at I2C 0x34 on
- *   SDA 41 / SCL 42), switched by FreeInk's EpdBus through the TwoWire
- *   shim (board_waveshare_s3_epaper_397_wire.cpp); this file uses the
- *   same bus for the PMIC's gauge and power-off;
+ *   the EPD power rail (EPD_VCC) is the main 3V3 rail through a Q2
+ *   load switch whose control the AXP2101's ALDO3 drives (PMIC at
+ *   I2C 0x34 on SDA 41 / SCL 42), switched by FreeInk's EpdBus
+ *   through the TwoWire shim (board_waveshare_s3_epaper_397_wire.cpp);
+ *   this file uses the same bus for the PMIC's gauge and power-off;
  *   buttons UP 4, OK 5, DOWN 6, BOOT 0, all active-low.
  *
  * v1 is display-only: the ES8311 codec and the board's microphone are not

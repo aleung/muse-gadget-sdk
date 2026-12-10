@@ -1815,6 +1815,17 @@ extern "C" cJSON *noise_ctrl_device_health_json(bool for_bug_report) {
             "none", "fetch_returned", "present_lock", "present_held",
             "strip_applied",
         };
+        /* Stage 3.25: TG28 REG20 (PWRON) / REG21 (PWROFF) bit names,
+         * indexed by bit number (datasheet register tables). */
+        static const char *const pwron_bits[8] = {
+            "pok_low", "irq_pulldown", "vbus_good", "battery_gt_3v3",
+            "battery_inserted", "en_pwron", NULL, NULL,
+        };
+        static const char *const pwroff_bits[8] = {
+            "pok_offlevel", "sw_config", "en_pwron_low", "vsys_undervolt",
+            "vbus_overvolt", "dcdc_undervolt", "dcdc_overvolt",
+            "die_overtemp",
+        };
         auto rr_name = [&](int rr, char *buf, size_t n) -> const char * {
             if (rr < 0) return NULL;
             if (rr < (int)(sizeof(names) / sizeof(names[0]))) {
@@ -1899,6 +1910,51 @@ extern "C" cJSON *noise_ctrl_device_health_json(bool for_bug_report) {
                          r->pmic_irq[1], r->pmic_irq[2]);
                 cJSON_AddStringToObject(pm, "irq", hex);
             }
+            /* Stage 3.25: TG28 power forensics — raw bytes plus the
+             * set-bit names; null when the early() read failed. */
+            auto bit_names = [](uint8_t v, const char *const bits[8]) {
+                cJSON *arr = cJSON_CreateArray();
+                for (int b = 0; b < 8; b++) {
+                    if (((v >> b) & 1) && bits[b]) {
+                        cJSON_AddItemToArray(arr, cJSON_CreateString(bits[b]));
+                    }
+                }
+                return arr;
+            };
+            if (r->pmic_pwron != 0xFF) {
+                cJSON_AddNumberToObject(pm, "pwron", r->pmic_pwron);
+                cJSON_AddItemToObject(pm, "pwron_src",
+                                      bit_names(r->pmic_pwron, pwron_bits));
+            } else {
+                cJSON_AddItemToObject(pm, "pwron", cJSON_CreateNull());
+                cJSON_AddItemToObject(pm, "pwron_src", cJSON_CreateNull());
+            }
+            if (r->pmic_pwroff != 0xFF) {
+                cJSON_AddNumberToObject(pm, "pwroff", r->pmic_pwroff);
+                cJSON_AddItemToObject(pm, "pwroff_src",
+                                      bit_names(r->pmic_pwroff, pwroff_bits));
+            } else {
+                cJSON_AddItemToObject(pm, "pwroff", cJSON_CreateNull());
+                cJSON_AddItemToObject(pm, "pwroff_src", cJSON_CreateNull());
+            }
+            if (r->pmic_cfg[0] != 0xFF) {
+                char hex[16];
+                snprintf(hex, sizeof(hex), "%02x%02x%02x%02x%02x%02x",
+                         r->pmic_cfg[0], r->pmic_cfg[1], r->pmic_cfg[2],
+                         r->pmic_cfg[3], r->pmic_cfg[4], r->pmic_cfg[5]);
+                cJSON_AddStringToObject(pm, "cfg", hex);
+            } else {
+                cJSON_AddItemToObject(pm, "cfg", cJSON_CreateNull());
+            }
+            if (r->pmic_cfg[5] != 0xFF) {
+                /* REG27 OFFLEVEL bits [3:2]: 00=4s, 01=6s, 10=8s, 11=10s. */
+                static const int offlevel_s[4] = {4, 6, 8, 10};
+                cJSON_AddNumberToObject(pm, "pmic_offlevel_s",
+                                        offlevel_s[(r->pmic_cfg[5] >> 2) & 3]);
+            } else {
+                cJSON_AddItemToObject(pm, "pmic_offlevel_s",
+                                      cJSON_CreateNull());
+            }
             cJSON_AddItemToObject(o, "pmic", pm);
             if (r->bus != 0xFF) {
                 cJSON *bs = cJSON_CreateObject();
@@ -1979,6 +2035,18 @@ extern "C" cJSON *noise_ctrl_device_health_json(bool for_bug_report) {
             cJSON_AddItemToArray(hist, rec_json(h));
         }
         cJSON_AddItemToObject(metrics, "boot_history", hist);
+        {
+            /* Stage 3.25: executed full refreshes by path and pause
+             * state, persisted across boots (see muse_boot_diag.h). */
+            uint32_t fa, fp, sa, sp;
+            muse_boot_diag_full_refresh_counts(&fa, &fp, &sa, &sp);
+            cJSON *fr = cJSON_CreateObject();
+            cJSON_AddNumberToObject(fr, "frame_awake", (double)fa);
+            cJSON_AddNumberToObject(fr, "frame_paused", (double)fp);
+            cJSON_AddNumberToObject(fr, "strip_awake", (double)sa);
+            cJSON_AddNumberToObject(fr, "strip_paused", (double)sp);
+            cJSON_AddItemToObject(metrics, "full_refresh", fr);
+        }
     }
     /* Stage 3.15 (fridge power attribution): surface the battery module's
      * own accounting so drain can be attributed without a bench meter:
