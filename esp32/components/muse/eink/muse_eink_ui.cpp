@@ -861,8 +861,6 @@ static bool present_image(void)
  * and re-applied after every full present, which overwrites the band
  * with the frame's own left edge. Bands are the framebuffer's leftmost
  * 40 px: 480 rows of 5 bytes. */
-#define STRIP_FULL_INTERVAL_US (3600LL * 1000000)   /* wall-clock between full-frame cleans */
-
 static SemaphoreHandle_t s_strip_mutex;
 static uint8_t s_strip_band[480 * 5];
 static uint8_t s_strip_applied[480 * 5];
@@ -917,30 +915,18 @@ static void strip_apply(void)
     /* The windowed path is Fast-only in the SSD1677 driver — there is no
      * full waveform for a region — so the band accrues ghosting from its
      * diff updates and the clock glyphs blur over days (user report,
-     * 2026-12-04). An apply whose last full-frame clean is over an hour
-     * old goes out as a full-frame FULL_REFRESH instead: the band is
-     * already composited into the framebuffer above, so the full
-     * waveform scrubs the band along with the frame.
+     * 2026-12-04). Stage 3.19 added a periodic full-frame clean from
+     * this path (counted applies; 3.20 switched it to a wall-clock
+     * trigger) — and unattended greying of the whole panel dates from
+     * exactly that change: the clean fires inside Wi-Fi nap wake
+     * windows, hard against the reconnect burst, on the one refresh
+     * path 3.23's RF quiet window cannot cover.
      *
-     * Stage 3.19 counted applies (one clean per 60), assuming the band's
-     * ~1/min cadence. Under Wi-Fi nap the strip task only actually runs
-     * inside the wake windows, so unattended the count took ~30 h to
-     * fill while the DU updates kept dribbling — and the panel's static
-     * pixels (expired rows' black fills, the band's blank stretch) drift
-     * grey under DU's non-neutral no-change drive (user reports with
-     * photos, 2026-12-07/08; the found-state strip clock lagged 21 min).
-     * Stage 3.20 puts the clean on wall-clock time instead: the first
-     * apply at or past the hour fires it, nap wake windows included, so
-     * the panel is scrubbed about hourly no matter how it is used. The
-     * cost is one ~2 s full-panel flash an hour, almost always inside a
-     * wake window nobody is watching. */
-    if (s_last_full_us == 0
-        || esp_timer_get_time() - s_last_full_us >= STRIP_FULL_INTERVAL_US) {
-        note_full_refresh();
-        s_display.displayBuffer(EInkDisplay::FULL_REFRESH);
-    } else {
-        s_display.displayWindow(760, 0, 40, (uint16_t)rows);
-    }
+     * 3.24 A/B：边条全刷禁用，判别发灰源 — the strip goes out windowed
+     * Fast only (the 3.18 behaviour). Frame presents keep their own
+     * clean cadence: present_image() still calls note_full_refresh()
+     * on its periodic full presents. */
+    s_display.displayWindow(760, 0, 40, (uint16_t)rows);
     /* Bookkeeping: this build is single-buffer (the muse component
      * defines EINK_DISPLAY_SINGLE_BUFFER_MODE), so the driver diffs
      * the window against the controller's RED plane — which a full
