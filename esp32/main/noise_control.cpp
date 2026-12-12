@@ -53,6 +53,9 @@
 extern "C" {
 #include "cJSON.h"
 #include "led_status.h"
+#if CONFIG_HOMEHUB_FRIDGE_FRAME_PULL
+#include "fridge_pull.h"
+#endif
 #if CONFIG_HOMEHUB_LED_BACKEND_RETERMINAL_UC8179 || \
     CONFIG_HOMEHUB_LED_BACKEND_RETERMINAL_SPECTRA6
 #include "reterminal_battery.h"
@@ -2047,6 +2050,18 @@ extern "C" cJSON *noise_ctrl_device_health_json(bool for_bug_report) {
             cJSON_AddNumberToObject(fr, "strip_paused", (double)sp);
             cJSON_AddItemToObject(metrics, "full_refresh", fr);
         }
+#if CONFIG_HOMEHUB_FRIDGE_FRAME_PULL
+        {
+            /* Stage 3.26: version-driven pull observability — manifest
+             * reads vs presented pulls since boot. */
+            cJSON_AddNumberToObject(
+                metrics, "manifest_read_count",
+                (double)fridge_pull_manifest_read_count());
+            cJSON_AddNumberToObject(
+                metrics, "version_pull_count",
+                (double)fridge_pull_version_pull_count());
+        }
+#endif
     }
     /* Stage 3.15 (fridge power attribution): surface the battery module's
      * own accounting so drain can be attributed without a bench meter:

@@ -22,12 +22,19 @@
 // and drawn by the download task). The VM only has to keep the file at
 // CONFIG_HOMEHUB_FRIDGE_FRAME_PATH current.
 //
-// Schedule: once the session is up after boot, then every
-// CONFIG_HOMEHUB_FRIDGE_FRAME_PULL_INTERVAL_MIN minutes, and once more when
-// a session returns after a long absence. A pull that cannot start, or a
-// fetch that fails, is only logged — the current screen stays — and the
-// next attempt comes after FRIDGE_PULL_RETRY_US instead of the interval,
-// so a transient at boot cannot leave the Ready screen up for hours.
+// Schedule (stage 3.26, version-driven): there is no pull interval.
+// Every manifest read — boot, session return (including the 30-minute
+// nap wake window), a fridge.content_changed push, a rocker step's
+// background re-read, a failure retry — is followed by one comparison:
+// the manifest's content_version against the version on the panel.
+// Different (or nothing drawn yet) pulls at once; equal does nothing.
+// The only retained protection is failure retry backoff
+// (FRIDGE_PULL_RETRY_US and friends), so a dead network or a broken
+// server cannot spin inside a wake window. Before 3.26 a 180-minute
+// interval plus reconnect gating also stood in front of the pull;
+// once Wi-Fi nap made push delivery unreliable that backstop became
+// the de facto path and content lagged hours behind the ledger
+// (2026-12-12).
 //
 // Views: the renderer on the VM publishes a manifest
 // (CONFIG_HOMEHUB_FRIDGE_VIEWS_PATH, {"views": ["<frame path>", ...]})
@@ -44,11 +51,11 @@
 // pull: the boot fetch races session setup, and losing that race must
 // not strand the gadget on the fallback list for the whole session.
 // Once a manifest has loaded, failures retry on the 5-minute delay.
-// Stage 3: the manifest is also re-read on the pull interval in a
-// steady session — its generated_at feeds the sidebar's staleness
-// judgement — and a periodic pull whose view already shows the
-// manifest's content_version is skipped outright (a re-render that
-// changed no frame's bytes must not cost a panel refresh).
+// Stage 3: generated_at feeds the sidebar's staleness judgement, and
+// a pull whose view already shows the manifest's content_version is
+// skipped outright (a re-render that changed no frame's bytes must
+// not cost a panel refresh) — since 3.26 that skip is simply the
+// version comparison itself, applied to every trigger alike.
 //
 // Stage 3.13: while the manifest carries a content_version, a want is
 // served by a prefetch chain instead of a lone fetch: every view's
@@ -129,10 +136,6 @@ static const char *TAG = "link.fridge";
 // gets its clock and proof-of-life strip. By then the boot heap has
 // long settled, so the sidebar costs the fetch gate nothing.
 #define FRIDGE_STRIP_DEFER_US (180LL * 1000 * 1000)
-// A session returning sooner than this after the last attempt does not
-// re-pull on its own; the periodic cycle covers it. Keeps a flapping
-// connection from refreshing the panel over and over.
-#define FRIDGE_PULL_RECONNECT_MIN_US (15LL * 60 * 1000000)
 // The auto-sleep the user picked for the appliance (60 s, 2026-11-27),
 // pinned at pull start (see fridge_pull_start).
 #define FRIDGE_SLEEP_S 60
@@ -158,11 +161,25 @@ static SemaphoreHandle_t s_views_lock;
 // The renderer's generated_at and content_version from the last
 // applied manifest (see fridge_manifest_parse_meta). generated_at goes
 // straight to the sidebar module, which judges data staleness with it.
-// content_version lets a periodic pull skip the frame fetch when the
-// renderer has re-rendered (or not) without changing any frame's
-// bytes: the panel already shows exactly those bytes.
+// content_version is compared against the panel's drawn version after
+// every manifest read (stage 3.26): equal means the panel already
+// shows exactly those bytes and nothing is fetched.
 static char s_content_version[24];  // "" = no version known
-static int64_t s_last_manifest_ok_us;  // last successful fetch (timer us)
+
+// Stage 3.26 observability: successful manifest applies and presented
+// fetches started because the version differed, since boot. RAM-only;
+// surfaced in device.health so a wake window's read-vs-pull behaviour
+// can be verified from one health read.
+static atomic_uint s_manifest_read_count;
+static atomic_uint s_version_pull_count;
+
+unsigned fridge_pull_manifest_read_count(void) {
+    return atomic_load(&s_manifest_read_count);
+}
+
+unsigned fridge_pull_version_pull_count(void) {
+    return atomic_load(&s_version_pull_count);
+}
 
 // The frame the panel was last told to draw by a pull: written by
 // fridge_pull_done (download task) just before it bumps s_result_seq,
@@ -532,7 +549,6 @@ static bool fridge_pull_refresh_manifest(void) {
         // snapshot is meaningless until refetched under the new list.
         memset(s_slot_valid, 0, sizeof(s_slot_valid));
     }
-    s_last_manifest_ok_us = esp_timer_get_time();
     if (have_meta && meta.has_generated_at) {
         fridge_strip_note_manifest(meta.generated_at);
     }
@@ -540,6 +556,7 @@ static bool fridge_pull_refresh_manifest(void) {
         snprintf(s_content_version, sizeof(s_content_version), "%s",
                  meta.content_version);
     }
+    atomic_fetch_add(&s_manifest_read_count, 1);
     ESP_LOGI(TAG, "view manifest: %u view(s); current %u: %s", s_views.count,
              s_view_index + 1, s_views.paths[s_view_index]);
     muse_boot_diag_stage(MUSE_BOOT_STAGE_MANIFEST);
@@ -568,6 +585,7 @@ static atomic_bool s_pull_busy;
 bool muse_fridge_pull_busy(void) {
     return atomic_load(&s_pull_busy);
 }
+
 
 static void fridge_pull_done(const image_fetch_result_t *r, void *user) {
     (void)user;
@@ -625,13 +643,9 @@ static int fridge_pull_first_stale(void) {
 static void fridge_pull_task(void *arg) {
     (void)arg;
     s_pull_task = xTaskGetCurrentTaskHandle();
-    const int64_t interval_us =
-        (int64_t)CONFIG_HOMEHUB_FRIDGE_FRAME_PULL_INTERVAL_MIN * 60 * 1000000LL;
-    int64_t next_us = 0;          // earliest time the next attempt may start
+    int64_t next_us = 0;          // failure-backoff gate: no attempt before
     int64_t last_attempt_us = 0;  // when the last attempt started (0 = none)
     unsigned seen_seq = atomic_load(&s_result_seq);
-    bool boot_pending = true;   // the post-boot pull has not started yet
-    bool retry_pending = false; // the last fetch failed: retry after the delay
     bool was_connected = false;
     bool manifest_pending = true;  // fetch before the first pull
     int64_t manifest_retry_us = 0; // a failed manifest fetch retries then
@@ -639,8 +653,6 @@ static void fridge_pull_task(void *arg) {
                                    // until then, retries stay on the
                                    // short delay (see the manifest block)
     bool view_dirty = false;       // the index changed and is not drawn yet
-    bool refresh_want = false;     // a server push asked for a refresh
-                                   // of the current view (stage 3.9)
     bool fetch_busy = false;       // a fetch started by this task is
                                    // still in flight (stage 3.13)
     bool prefetch_armed = false;   // the chain below is filling stale
@@ -652,9 +664,8 @@ static void fridge_pull_task(void *arg) {
     unsigned drawn_index = 0;
     char drawn_version[24] = "";
     bool drawn_valid = false;
-    ESP_LOGI(TAG, "frame pull on: %s every %d min",
-             CONFIG_HOMEHUB_FRIDGE_FRAME_PATH,
-             CONFIG_HOMEHUB_FRIDGE_FRAME_PULL_INTERVAL_MIN);
+    ESP_LOGI(TAG, "frame pull on: %s (version-driven)",
+             CONFIG_HOMEHUB_FRIDGE_FRAME_PATH);
     for (;;) {
         int64_t now = esp_timer_get_time();
         bool connected = config_setup_complete() && noise_ctrl_is_connected();
@@ -705,11 +716,9 @@ static void fridge_pull_task(void *arg) {
                 // re-arms it with the next want.
                 prefetch_armed = false;
                 muse_eink_fridge_hold(false);
-                if (last_attempt_us) {
-                    retry_pending = true;
-                    if (next_us > last_attempt_us + fail_retry_us) {
-                        next_us = last_attempt_us + fail_retry_us;
-                    }
+                if (last_attempt_us
+                    && next_us < last_attempt_us + fail_retry_us) {
+                    next_us = last_attempt_us + fail_retry_us;
                 }
             }
         }
@@ -730,12 +739,13 @@ static void fridge_pull_task(void *arg) {
 
         // Stage 3.9: a server push of a view's frame arrives here as a
         // refresh request — re-read the manifest (its content_version
-        // and generated_at moved) and re-draw the current view, so the
-        // panel keeps showing the view the user is on, refreshed,
-        // instead of the pushed view's frame.
+        // and generated_at moved); the version comparison below then
+        // decides whether the current view is re-drawn, so the panel
+        // keeps showing the view the user is on instead of the pushed
+        // view's frame. A push landing mid-pull merges into the same
+        // comparison: one batch of changes, one pull (stage 3.26).
         if (atomic_exchange(&s_refresh_pending, false)) {
             manifest_pending = true;
-            refresh_want = true;
         }
 
         // The manifest: at boot, on every session return, and on the
@@ -748,15 +758,6 @@ static void fridge_pull_task(void *arg) {
         // pick the real views up.
         bool manifest_tried = false;  // a fetch ran in this pass
         if (connected && !was_connected) manifest_pending = true;
-        // Stage 3: re-read the manifest on the pull cadence even in a
-        // steady session, so generated_at (the sidebar's staleness
-        // input) and content_version (the skip below) stay current.
-        // The retry schedule, when one is running, takes precedence.
-        if (connected && manifest_loaded && !manifest_pending
-            && !manifest_retry_us && s_last_manifest_ok_us
-            && now - s_last_manifest_ok_us >= interval_us) {
-            manifest_pending = true;
-        }
         if (connected && !manifest_pending && manifest_retry_us
             && now >= manifest_retry_us) {
             manifest_pending = true;
@@ -813,55 +814,32 @@ static void fridge_pull_task(void *arg) {
             }
         }
 
-        bool want = false;
-        bool periodic = false;  // the want is the plain interval pull
-        if (connected) {
-            if (view_dirty || refresh_want) {
-                want = true;  // a tilt pulls the new view at once; a
-                              // push refreshes the current one
-            } else if (now >= next_us) {
-                if (boot_pending || retry_pending) {
-                    want = true;
-                } else if (!was_connected
-                           && now - last_attempt_us >= FRIDGE_PULL_RECONNECT_MIN_US) {
-                    want = true;  // the session came back after a real absence
-                } else if (now - last_attempt_us >= interval_us) {
-                    want = true;  // periodic
-                    periodic = true;
-                }
-            }
-        }
-        if (want && periodic && drawn_valid && drawn_index == s_view_index
-            && s_content_version[0]
-            && strcmp(drawn_version, s_content_version) == 0
-            && now - s_last_manifest_ok_us < interval_us) {
-            // The manifest (re-read in this pass or a recent one) says
-            // the frames' bytes are the ones this view already shows:
-            // a re-render changed nothing, or none happened. Skip the
-            // fetch and the panel refresh; the schedule advances as
-            // if a pull had run. Only the plain periodic pull skips —
-            // boot, retry, reconnect and rocker pulls always draw.
-            ESP_LOGI(TAG, "frame pull skipped: content %s unchanged",
-                     s_content_version);
-            last_attempt_us = now;
-            next_us = now + interval_us;
-            want = false;
-        }
+        // Stage 3.26: the one trigger. Whatever read the manifest —
+        // boot, session return, push, rocker — the panel pulls iff
+        // the manifest's version is not what it already shows (or
+        // nothing is drawn yet, or the drawn view is not current).
+        // view_dirty (rocker cache miss) pulls its target view; it
+        // has hung, unattempted, while the session was down, so a
+        // tilt during nap never fires into a dead session. The
+        // fallback list (no manifest ever, no version) still gets
+        // its one boot frame. Failure backoff (next_us) is the only
+        // gate left.
+        bool version_differs = s_content_version[0]
+            && (!drawn_valid || drawn_index != s_view_index
+                || strcmp(drawn_version, s_content_version) != 0);
+        bool want = connected && now >= next_us
+            && (view_dirty || version_differs
+                || (!manifest_loaded && !drawn_valid));
         if (want && s_content_version[0]) {
             // Stage 3.13: with a version to tag snapshots by, a want
             // is served by the prefetch chain, not a lone fetch: it
             // fills the current view first and the rest behind it,
             // so the next tilt is instant too. The chain driver
-            // below runs it; the schedule advances as if a pull had
-            // started.
+            // below runs it.
             prefetch_armed = true;
-            boot_pending = false;
-            retry_pending = false;
-            refresh_want = false;
             view_dirty = false;
             want = false;
             last_attempt_us = now;
-            next_us = now + interval_us;
         }
         if (want) {
             // Still on the fallback list: try the manifest once more
@@ -886,17 +864,14 @@ static void fridge_pull_task(void *arg) {
                 s_views.paths[s_view_index], IMAGE_FETCH_DEFAULT_ROW,
                 fridge_pull_done, NULL, &code, &message);
             last_attempt_us = now;
-            retry_pending = false;
             if (started) {
-                boot_pending = false;
                 view_dirty = false;
-                refresh_want = false;
                 fetch_busy = true;
                 s_pending_index = s_view_index;
                 s_pending_presented = true;
                 snprintf(s_pending_version, sizeof(s_pending_version),
                          "%s", s_content_version);
-                next_us = now + interval_us;
+                atomic_fetch_add(&s_version_pull_count, 1);
                 ESP_LOGI(TAG, "frame pull started");
             } else {
                 // The fetch could not start. "busy" (another download
@@ -907,12 +882,9 @@ static void fridge_pull_task(void *arg) {
                 // other refusal (low memory is the realistic one)
                 // keeps the current screen and retries after the
                 // failure delay; a rocker step that met it retries on
-                // that same delay (like a failed fetch), not a whole
-                // interval later.
+                // that same delay, like a failed fetch.
                 bool busy = code && strcmp(code, "busy") == 0;
-                if (view_dirty || refresh_want || busy) retry_pending = true;
                 view_dirty = false;
-                refresh_want = false;
                 muse_eink_fridge_quiet_arm(false);  // nothing started
                 ESP_LOGW(TAG, "frame pull not started: %s: %s",
                          code ? code : "error",
@@ -952,7 +924,9 @@ static void fridge_pull_task(void *arg) {
                 last_attempt_us = now;
                 if (started) {
                     fetch_busy = true;
-                    next_us = now + interval_us;
+                    if (present_it) {
+                        atomic_fetch_add(&s_version_pull_count, 1);
+                    }
                     ESP_LOGI(TAG, "prefetch %d/%u: %s%s", slot + 1,
                              s_views.count, s_views.paths[slot],
                              present_it ? " (presented)" : "");
@@ -961,7 +935,6 @@ static void fridge_pull_task(void *arg) {
                     muse_eink_fridge_quiet_arm(false);
                     muse_eink_fridge_hold(false);
                     prefetch_armed = false;
-                    retry_pending = true;
                     next_us = now + (busy ? FRIDGE_BUSY_RETRY_US
                                           : fail_retry_us);
                     ESP_LOGW(TAG, "prefetch not started: %s: %s",
@@ -977,8 +950,7 @@ static void fridge_pull_task(void *arg) {
         // window; the input side's cap bounds the cost.
         atomic_store(&s_pull_busy, fetch_busy || prefetch_armed
                      || manifest_pending || manifest_retry_us != 0
-                     || view_dirty || refresh_want || boot_pending
-                     || retry_pending);
+                     || view_dirty);
         // The poll is the schedule's heartbeat; a rocker step notifies
         // the task so a tilt does not wait it out.
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(FRIDGE_PULL_POLL_MS));

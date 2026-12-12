@@ -21,12 +21,12 @@ extern "C" {
 #endif
 
 // Starts the frame pull task (CONFIG_HOMEHUB_FRIDGE_FRAME_PULL). The gadget
-// fetches the frame at CONFIG_HOMEHUB_FRIDGE_FRAME_PATH from the VM itself —
-// the same fetch display.draw_file uses — once the Link session is up after
-// boot, then again every CONFIG_HOMEHUB_FRIDGE_FRAME_PULL_INTERVAL_MIN
-// minutes. Call once, after noise_ctrl_init(); the task waits for setup and
-// the session on its own, and a failed pull only ever shortens the wait for
-// the next one.
+// fetches frames from the VM itself — the same fetch display.draw_file
+// uses — whenever a manifest read (boot, session return, push, rocker)
+// shows a content_version different from the panel's (stage 3.26,
+// version-driven; no pull interval). Call once, after noise_ctrl_init();
+// the task waits for setup and the session on its own, and a failed pull
+// retries after a backoff.
 //
 // The task also fetches the view manifest at
 // CONFIG_HOMEHUB_FRIDGE_VIEWS_PATH whenever the session comes up and draws
@@ -60,6 +60,12 @@ bool fridge_pull_path_is_view(const char *path);
 // changed", and the panel keeps showing the view the user is on,
 // refreshed. Safe to call from any task.
 void fridge_pull_request_refresh(void);
+
+// Stage 3.26 observability counters (since boot, RAM-only) for
+// device.health: successful manifest applies, and presented fetches
+// started because the version differed.
+unsigned fridge_pull_manifest_read_count(void);
+unsigned fridge_pull_version_pull_count(void);
 
 #ifdef __cplusplus
 }
